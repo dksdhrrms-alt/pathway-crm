@@ -3,6 +3,7 @@ import { UserRole } from './users';
 export const MENU_ITEMS = [
   'Home', 'Accounts', 'Contacts', 'Opportunities', 'Tasks',
   'Reports', 'Insights', 'Sales', 'Sales Dashboard', 'R&D', 'Trials', 'Inventory',
+  'Directory',
   'Marketing', 'Marketing Approver', 'Admin',
 ] as const;
 
@@ -33,31 +34,31 @@ const DEFAULT_PERMISSIONS: PermissionsMap = {
   sales: {
     Home: true, Accounts: true, Contacts: true, Opportunities: true,
     Tasks: true, Reports: false, Insights: false, Sales: false, 'Sales Dashboard': false,
-    'R&D': true, Trials: true, Inventory: false,
+    'R&D': true, Trials: true, Inventory: false, Directory: true,
     Marketing: false, 'Marketing Approver': false, Admin: false,
   },
   marketing: {
     Home: true, Accounts: true, Contacts: true, Opportunities: true,
     Tasks: true, Reports: true, Insights: true, Sales: false, 'Sales Dashboard': false,
-    'R&D': true, Trials: true, Inventory: false,
+    'R&D': true, Trials: true, Inventory: false, Directory: true,
     Marketing: true, 'Marketing Approver': false, Admin: false,
   },
   sales_director: {
     Home: true, Accounts: true, Contacts: true, Opportunities: true,
     Tasks: true, Reports: true, Insights: true, Sales: true, 'Sales Dashboard': true,
-    'R&D': true, Trials: true, Inventory: false,
+    'R&D': true, Trials: true, Inventory: false, Directory: true,
     Marketing: false, 'Marketing Approver': false, Admin: false,
   },
   coo: {
     Home: true, Accounts: true, Contacts: true, Opportunities: true,
     Tasks: true, Reports: true, Insights: true, Sales: true, 'Sales Dashboard': true,
-    'R&D': true, Trials: true, Inventory: true,
+    'R&D': true, Trials: true, Inventory: true, Directory: true,
     Marketing: false, 'Marketing Approver': false, Admin: false,
   },
   technical_manager: {
     Home: true, Accounts: true, Contacts: true, Opportunities: true,
     Tasks: true, Reports: true, Insights: true, Sales: false, 'Sales Dashboard': false,
-    'R&D': true, Trials: true, Inventory: false,
+    'R&D': true, Trials: true, Inventory: false, Directory: true,
     Marketing: false, 'Marketing Approver': false, Admin: false,
   },
   // Intern: deliberately narrow — Accounts + Contacts only. No
@@ -67,7 +68,7 @@ const DEFAULT_PERMISSIONS: PermissionsMap = {
   intern: {
     Home: false, Accounts: true, Contacts: true, Opportunities: false,
     Tasks: false, Reports: false, Insights: false, Sales: false, 'Sales Dashboard': false,
-    'R&D': false, Trials: false, Inventory: false,
+    'R&D': false, Trials: false, Inventory: false, Directory: false,
     Marketing: false, 'Marketing Approver': false, Admin: false,
   },
 };

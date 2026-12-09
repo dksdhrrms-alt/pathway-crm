@@ -9,7 +9,7 @@ import { useMenuAccess } from '@/hooks/useMenuAccess';
 import { useUsers } from '@/lib/UserContext';
 import {
   Home, Building2, Users, Target, CheckSquare, BarChart3, DollarSign,
-  ScanLine, Lightbulb, Archive, FlaskConical, Package, Settings,
+  ScanLine, Lightbulb, Archive, FlaskConical, Package, Settings, BookUser,
 } from 'lucide-react';
 
 const ICON_PROPS = { className: 'w-5 h-5', strokeWidth: 1.8 } as const;
@@ -27,6 +27,7 @@ const ArchiveIcon   = () => <Archive {...ICON_PROPS} />;
 const RndIcon       = () => <FlaskConical {...ICON_PROPS} />;
 const ProductsIcon  = () => <Package {...ICON_PROPS} />;
 const AdminIcon     = () => <Settings {...ICON_PROPS} />;
+const DirectoryIcon = () => <BookUser {...ICON_PROPS} />;
 
 const navItems = [
   { href: '/dashboard', label: 'Home', icon: HomeIcon },
@@ -49,7 +50,7 @@ const salesDashSubItems = [
 const menuMap: Record<string, string> = {
   '/dashboard': 'Home', '/accounts': 'Accounts', '/contacts': 'Contacts',
   '/opportunities': 'Opportunities', '/tasks': 'Tasks', '/reports': 'Reports',
-  '/sales': 'Sales', '/admin': 'Admin',
+  '/sales': 'Sales', '/admin': 'Admin', '/directory': 'Directory',
 };
 
 export default function Sidebar() {
@@ -241,6 +242,9 @@ export default function Sidebar() {
     // the user recorded. Available to every role (see useMenuAccess
     // ROLE_DEFAULTS — `archive` is in every set).
     { href: '/archive' as const, label: 'Archive', icon: ArchiveIcon },
+    // Directory — company staff list with birthdays. Everyone can view;
+    // add / edit / delete is gated by role inside the page itself.
+    { href: '/directory' as const, label: 'Directory', icon: DirectoryIcon },
     // NOTE: /rnd is now rendered as a sub-item under the "R&D / Marketing"
     // expandable parent below — don't add it back to allItems.
     { href: '/reports' as const, label: 'Reports', icon: ReportsIcon },
