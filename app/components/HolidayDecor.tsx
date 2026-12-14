@@ -48,21 +48,52 @@ export default function HolidayDecor() {
       <style>{`
         @keyframes holiday-fall {
           0%   { transform: translate3d(0, -10vh, 0) rotate(0deg);   opacity: 0; }
-          10%  { opacity: 0.8; }
+          10%  { opacity: var(--flake-max-opacity, 0.95); }
           100% { transform: translate3d(var(--drift, 20px), 110vh, 0) rotate(360deg); opacity: 0; }
         }
         .holiday-flake {
           position: fixed;
           top: 0;
-          color: #ffffff;
+          /* Light-mode default. Prior attempts used very light tones
+             (#ffffff → invisible on white, #8fb4de at 0.75 → user
+             reported still invisible). Switched to a solid mid-
+             brand-blue so the snowflake character is unambiguously
+             darker than every app background (white / gray-50 / the
+             pale-green cards). Opacity dialed up so they don't look
+             like dust. */
+          color: #2d6cdf;
+          --flake-max-opacity: 0.95;
+          /* Soft white outer glow for a frosty edge on both modes. */
+          text-shadow:
+            0 0 4px rgba(255, 255, 255, 0.9),
+            0 0 10px rgba(45, 108, 223, 0.35);
           pointer-events: none;
           user-select: none;
           will-change: transform, opacity;
-          text-shadow: 0 0 6px rgba(255,255,255,0.4);
           animation-name: holiday-fall;
           animation-timing-function: linear;
           animation-iteration-count: infinite;
           z-index: 10;
+        }
+        /* Dark mode — pathway uses .dark on <html>. Classic bright
+           white snowflake with white glow. */
+        html.dark .holiday-flake {
+          color: #ffffff;
+          --flake-max-opacity: 0.9;
+          text-shadow:
+            0 0 4px rgba(255, 255, 255, 0.7),
+            0 0 10px rgba(173, 216, 255, 0.4);
+        }
+        /* OS-level dark preference when the app hasn't explicitly
+           toggled .dark on the html element yet. */
+        @media (prefers-color-scheme: dark) {
+          html:not(.light) .holiday-flake {
+            color: #ffffff;
+            --flake-max-opacity: 0.9;
+            text-shadow:
+              0 0 4px rgba(255, 255, 255, 0.7),
+              0 0 10px rgba(173, 216, 255, 0.4);
+          }
         }
         @media (prefers-reduced-motion: reduce) {
           .holiday-flake { display: none !important; }
@@ -73,7 +104,7 @@ export default function HolidayDecor() {
         {FLAKES.map((i) => {
           // Deterministic spread so re-mounts don't jitter.
           const left = (i * 41) % 100;
-          const size = 10 + ((i * 7) % 14);        // 10-23 px
+          const size = 14 + ((i * 7) % 16);        // 14-29 px (bumped for visibility on white bg)
           const duration = 10 + ((i * 3) % 12);    // 10-21 s
           const delay = -((i * 1.3) % 10);         // negative → start mid-cycle
           const drift = ((i * 13) % 40) - 20;      // -20 ~ +19 px horizontal drift
