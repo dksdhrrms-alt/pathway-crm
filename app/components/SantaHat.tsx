@@ -39,16 +39,17 @@ export default function SantaHat() {
       aria-hidden="true"
       className="absolute pointer-events-none select-none"
       style={{
-        // Anchored to the top-left of the logo's "p" figure.
-        // The logo's "p" takes roughly the left ~38% of a 48-px
-        // height image, so a 30×30 hat tilted left sits well.
-        width: 30,
-        height: 30,
-        top: -10,
-        left: -6,
-        transform: 'rotate(-18deg)',
+        // Sized for the standalone "p" mark (approx 25×48 at the
+        // sidebar's h-12 setting). A 22×22 hat tilted left covers
+        // the small person figure at the top of the mark without
+        // swallowing the whole glyph.
+        width: 22,
+        height: 22,
+        top: -9,
+        left: -5,
+        transform: 'rotate(-20deg)',
         transformOrigin: '70% 90%',
-        filter: 'drop-shadow(0 1px 1px rgba(0,0,0,0.25))',
+        filter: 'drop-shadow(0 1px 1px rgba(0,0,0,0.3))',
       }}
     >
       {/* Red cone */}

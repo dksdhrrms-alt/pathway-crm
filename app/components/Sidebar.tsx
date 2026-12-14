@@ -280,22 +280,21 @@ export default function Sidebar() {
         aria-label="Pathway Intermediates Americas — go to Home"
         title="Go to Home"
       >
-        {/* White rounded chip behind the logo — the brand logo is
-            dark navy on dark blue, which completely disappears
-            against the sidebar's near-black background. The chip
-            gives it a solid light backdrop so both the "p" person
-            mark and the "PATHWAY INTERMEDIATES" wordmark read
-            correctly, and the santa hat (when active) overlays on
-            top of the chip for a consistent look. */}
-        <div className="relative shrink-0 rounded-xl bg-white/95 p-1.5 shadow-sm">
+        {/* Just the "p" mark — the full wordmark was redundant with
+            the "Pathway Intermediates / AMERICAS" text block
+            immediately to the right of it, and looked cluttered.
+            Using /pathway-logo-mark.png which is the same brand
+            file cropped to the mark only. No white chip either,
+            since the mark alone sits cleanly on the dark sidebar. */}
+        <div className="relative shrink-0">
           {/* eslint-disable-next-line @next/next/no-img-element */}
-          <img src="/pathway-logo.png" alt=""
-            className="h-14 w-auto block select-none"
+          <img src="/pathway-logo-mark.png" alt=""
+            className="h-12 w-auto block select-none"
             draggable={false} />
           {/* SantaHat is self-gated — renders nothing outside the
               Dec 1 → Jan 7 window or when the user opted out of
               the holiday decor. Positioned over the top of the
-              "p" person figure in the logo. */}
+              "p" person figure in the mark. */}
           <SantaHat />
         </div>
         <div className="text-left">
