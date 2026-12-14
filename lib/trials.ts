@@ -64,6 +64,15 @@ export interface Trial {
   animalGroup: AnimalGroup;
   phase: string;
   finishedAt: string | null;
+  /** Expected trial start date (YYYY-MM-DD). Populated only after the
+   *  trial is actually scheduled (contract signed). Used together
+   *  with `projectedEndDate` to drive the Timeline view on /trials
+   *  so marketing can see upcoming work on a calendar. */
+  projectedStartDate: string | null;
+  /** Expected wrap-up date (YYYY-MM-DD). Partner of
+   *  projectedStartDate — a trial only appears on the Timeline
+   *  view when BOTH are set. */
+  projectedEndDate: string | null;
   createdBy: string | null;
   createdAt: string;
   updatedAt: string;
@@ -89,7 +98,10 @@ export interface TrialUpdate {
 
 type TrialRow = {
   id: string; name: string; animal_group: AnimalGroup; phase: string;
-  finished_at: string | null; created_by: string | null;
+  finished_at: string | null;
+  projected_start_date: string | null;
+  projected_end_date: string | null;
+  created_by: string | null;
   created_at: string; updated_at: string;
 };
 type UpdateRow = {
@@ -102,7 +114,10 @@ type UpdateRow = {
 function asTrial(r: TrialRow): Trial {
   return {
     id: r.id, name: r.name, animalGroup: r.animal_group, phase: r.phase,
-    finishedAt: r.finished_at, createdBy: r.created_by,
+    finishedAt: r.finished_at,
+    projectedStartDate: r.projected_start_date,
+    projectedEndDate: r.projected_end_date,
+    createdBy: r.created_by,
     createdAt: r.created_at, updatedAt: r.updated_at,
   };
 }
@@ -133,6 +148,8 @@ export async function upsertTrial(
     animal_group: input.animalGroup,
     phase: input.phase,
     finished_at: input.finishedAt ?? null,
+    projected_start_date: input.projectedStartDate ?? null,
+    projected_end_date: input.projectedEndDate ?? null,
     updated_at: new Date().toISOString(),
   };
   if (input.id) payload.id = input.id;

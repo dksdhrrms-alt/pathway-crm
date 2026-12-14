@@ -38,7 +38,7 @@ import {
 
 const ANIMAL_GROUPS: AnimalGroup[] = ['Poultry', 'Swine', 'Poultry/Swine', 'Ruminants', 'LATAM', 'Common'];
 
-type Tab = 'tracker' | 'history' | 'report';
+type Tab = 'tracker' | 'history' | 'report' | 'timeline';
 
 export default function TrialsPage() {
   const { data: session } = useSession();
@@ -253,9 +253,10 @@ export default function TrialsPage() {
           {/* Tabs */}
           <div className="mb-4 flex flex-wrap items-center gap-1 border-b border-gray-200 dark:border-slate-800 print:hidden">
             {([
-              ['tracker', 'Trial tracker', `${trials.filter((t) => !t.finishedAt).length} ongoing`],
-              ['history', 'Weekly history', `${updates.length} updates`],
-              ['report',  'Weekly report',  `week ending ${formatWeekEnding(weekEnding)}`],
+              ['tracker',  'Trial tracker',  `${trials.filter((t) => !t.finishedAt).length} ongoing`],
+              ['timeline', 'Timeline',       `${trials.filter((t) => t.projectedStartDate && t.projectedEndDate).length} scheduled`],
+              ['history',  'Weekly history', `${updates.length} updates`],
+              ['report',   'Weekly report',  `week ending ${formatWeekEnding(weekEnding)}`],
             ] as [Tab, string, string][]).map(([key, label, sub]) => (
               <button key={key} onClick={() => setTab(key)}
                 className={`px-4 py-2 text-sm font-medium rounded-t-lg transition-all ${
@@ -343,6 +344,13 @@ export default function TrialsPage() {
                   totalCount={reportRows.flat.length}
                   greenCount={greenCount}
                   amberRedCount={amberRedCount}
+                />
+              )}
+              {tab === 'timeline' && (
+                <TimelineView
+                  trials={trials.filter((t) => t.projectedStartDate && t.projectedEndDate)}
+                  latestByTrial={latestByTrial}
+                  onEditTrial={(t) => { setTrialModal(t); setTrialModalOpen(true); }}
                 />
               )}
             </>
@@ -684,6 +692,251 @@ function ReportView({ weekEnding, groups, totalCount, greenCount, amberRedCount 
   );
 }
 
+// ── Timeline view ─────────────────────────────────────────────
+// Horizontal gantt-style calendar. Each trial is one row with its
+// name on the left and a colored bar spanning its projected start
+// → end dates. Bars are grouped by animal_group. A vertical "today"
+// line crosses the whole grid so it's obvious what's in-flight vs
+// upcoming at a glance. Click a bar / name → open trial edit modal.
+//
+// Time window: user-selectable window around today (3m back / 9m
+// forward by default). Trials entirely outside the window are
+// hidden (they have a scheduled date but aren't relevant right now).
+//
+// Added for Patty 2026-12-14: marketing needs to see upcoming trials
+// in advance so they can prep collateral instead of reacting after
+// a trial has already started.
+function TimelineView({ trials, latestByTrial, onEditTrial }: {
+  trials: Trial[];
+  latestByTrial: Map<string, TrialUpdate>;
+  onEditTrial: (t: Trial) => void;
+}) {
+  // Window — 3 months back, 9 months forward from today. User can
+  // widen with the buttons below.
+  const [monthsBack, setMonthsBack] = useState(3);
+  const [monthsForward, setMonthsForward] = useState(9);
+
+  const today = useMemo(() => new Date(new Date().toDateString()), []);
+  const rangeStart = useMemo(() => {
+    const d = new Date(today);
+    d.setDate(1);
+    d.setMonth(d.getMonth() - monthsBack);
+    return d;
+  }, [today, monthsBack]);
+  const rangeEnd = useMemo(() => {
+    const d = new Date(today);
+    d.setMonth(d.getMonth() + monthsForward + 1);
+    d.setDate(0); // last day of that month
+    return d;
+  }, [today, monthsForward]);
+  const totalDays = Math.round((rangeEnd.getTime() - rangeStart.getTime()) / 86400_000) + 1;
+
+  // Months axis (header row with month name + width proportional to
+  // the number of days in that month).
+  const months = useMemo(() => {
+    const out: { label: string; days: number; firstDayOffset: number; isCurrent: boolean }[] = [];
+    const cur = new Date(rangeStart);
+    while (cur <= rangeEnd) {
+      const monthStart = new Date(cur.getFullYear(), cur.getMonth(), 1);
+      const monthEnd = new Date(cur.getFullYear(), cur.getMonth() + 1, 0);
+      const days = monthEnd.getDate();
+      const firstDayOffset = Math.round((monthStart.getTime() - rangeStart.getTime()) / 86400_000);
+      out.push({
+        label: monthStart.toLocaleDateString('en-US', { month: 'short', year: '2-digit' }),
+        days,
+        firstDayOffset,
+        isCurrent: monthStart.getFullYear() === today.getFullYear() && monthStart.getMonth() === today.getMonth(),
+      });
+      cur.setMonth(cur.getMonth() + 1);
+    }
+    return out;
+  }, [rangeStart, rangeEnd, today]);
+
+  // Filter trials to those overlapping the window, then group by animal_group.
+  const groups = useMemo(() => {
+    const filtered = trials.filter((t) => {
+      if (!t.projectedStartDate || !t.projectedEndDate) return false;
+      const s = new Date(t.projectedStartDate);
+      const e = new Date(t.projectedEndDate);
+      return e >= rangeStart && s <= rangeEnd;
+    });
+    const order: AnimalGroup[] = ['Poultry', 'Swine', 'Poultry/Swine', 'Ruminants', 'LATAM', 'Common'];
+    const byGroup = new Map<AnimalGroup, Trial[]>();
+    for (const t of filtered) {
+      const list = byGroup.get(t.animalGroup) ?? [];
+      list.push(t);
+      byGroup.set(t.animalGroup, list);
+    }
+    return order
+      .filter((g) => byGroup.has(g))
+      .map((g) => ({
+        animalGroup: g,
+        trials: byGroup.get(g)!.sort(
+          (a, b) => (a.projectedStartDate ?? '').localeCompare(b.projectedStartDate ?? ''),
+        ),
+      }));
+  }, [trials, rangeStart, rangeEnd]);
+
+  const todayOffset = Math.round((today.getTime() - rangeStart.getTime()) / 86400_000);
+
+  // Translate a Trial into `{leftPct, widthPct}` within the window.
+  function barGeometry(t: Trial): { leftPct: number; widthPct: number } | null {
+    if (!t.projectedStartDate || !t.projectedEndDate) return null;
+    const s = new Date(t.projectedStartDate);
+    const e = new Date(t.projectedEndDate);
+    const clampedStart = Math.max(0, Math.round((s.getTime() - rangeStart.getTime()) / 86400_000));
+    const clampedEnd = Math.min(totalDays - 1, Math.round((e.getTime() - rangeStart.getTime()) / 86400_000));
+    if (clampedEnd < clampedStart) return null;
+    return {
+      leftPct: (clampedStart / totalDays) * 100,
+      widthPct: ((clampedEnd - clampedStart + 1) / totalDays) * 100,
+    };
+  }
+
+  // Stage → color map. Uses the current stage from the latest
+  // update; when no update exists, falls back to "Pre-start".
+  function stageOf(t: Trial): TrialStage | 'Pre-start' {
+    if (t.finishedAt) return 'Complete';
+    const u = latestByTrial.get(t.id);
+    return u?.stage ?? 'Pre-start';
+  }
+
+  const STAGE_COLOR: Record<string, { bar: string; chip: string }> = {
+    'Pre-start':             { bar: 'bg-amber-200 dark:bg-amber-900/60 border-amber-300 dark:border-amber-800',           chip: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
+    'Protocol / Pre-start':  { bar: 'bg-amber-200 dark:bg-amber-900/60 border-amber-300 dark:border-amber-800',           chip: 'bg-amber-100 text-amber-800 dark:bg-amber-900/40 dark:text-amber-300' },
+    'Active Trial':          { bar: 'bg-emerald-300 dark:bg-emerald-800/70 border-emerald-500 dark:border-emerald-700',   chip: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-900/40 dark:text-emerald-300' },
+    'Analysis / Reporting':  { bar: 'bg-sky-300 dark:bg-sky-800/70 border-sky-500 dark:border-sky-700',                   chip: 'bg-sky-100 text-sky-800 dark:bg-sky-900/40 dark:text-sky-300' },
+    'On Hold':               { bar: 'bg-gray-300 dark:bg-slate-700 border-gray-400 dark:border-slate-600',                 chip: 'bg-gray-100 text-gray-700 dark:bg-slate-800 dark:text-gray-300' },
+    'Complete':              { bar: 'bg-gray-200 dark:bg-slate-800 border-gray-300 dark:border-slate-700',                 chip: 'bg-gray-100 text-gray-600 dark:bg-slate-800 dark:text-gray-400' },
+  };
+
+  const NAME_COL_WIDTH = 220; // px
+
+  if (groups.length === 0) {
+    return (
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-800 p-10 text-center">
+        <p className="text-sm text-gray-500 dark:text-gray-400">
+          No trials have projected start + end dates yet.
+        </p>
+        <p className="text-xs text-gray-400 mt-2 max-w-md mx-auto">
+          Edit a trial and fill in its <strong>Projected start</strong> and <strong>Projected end</strong> dates
+          (bottom of the Edit modal) to put it on the Timeline. Add only trials with signed contracts.
+        </p>
+      </div>
+    );
+  }
+
+  return (
+    <div className="space-y-3">
+      {/* Controls + legend */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2 text-xs">
+          <span className="text-muted-fg">Window:</span>
+          <button
+            onClick={() => { setMonthsBack(3); setMonthsForward(9); }}
+            className="px-2 py-1 rounded-md border border-gray-300 dark:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-800"
+          >3m back · 9m forward</button>
+          <button
+            onClick={() => { setMonthsBack(6); setMonthsForward(6); }}
+            className="px-2 py-1 rounded-md border border-gray-300 dark:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-800"
+          >±6 months</button>
+          <button
+            onClick={() => { setMonthsBack(0); setMonthsForward(12); }}
+            className="px-2 py-1 rounded-md border border-gray-300 dark:border-slate-600 hover:bg-gray-50 dark:hover:bg-slate-800"
+          >Next 12 months</button>
+        </div>
+        <div className="flex items-center gap-2 text-[11px]">
+          {(['Pre-start', 'Active Trial', 'Analysis / Reporting', 'On Hold', 'Complete'] as const).map((s) => (
+            <span key={s} className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded ${STAGE_COLOR[s].chip}`}>
+              <span className={`inline-block w-2 h-2 rounded-sm ${STAGE_COLOR[s].bar}`} />{s}
+            </span>
+          ))}
+        </div>
+      </div>
+
+      {/* Scroll container — grid scrolls horizontally if the pixel
+          width exceeds the viewport. Minimum 10 px/day keeps bars
+          readable even on a wide 12-month window. */}
+      <div className="bg-white dark:bg-slate-900 rounded-xl border border-gray-200 dark:border-slate-800 overflow-x-auto">
+        <div style={{ minWidth: Math.max(900, NAME_COL_WIDTH + totalDays * 8) }}>
+          {/* Month header */}
+          <div className="sticky top-0 z-10 bg-gray-50 dark:bg-slate-800/50 border-b border-gray-200 dark:border-slate-700 flex">
+            <div className="shrink-0 px-3 py-2 text-[11px] font-semibold text-muted-fg uppercase tracking-wide"
+              style={{ width: NAME_COL_WIDTH }}>Trial</div>
+            <div className="flex-1 relative flex">
+              {months.map((m) => (
+                <div key={m.firstDayOffset}
+                  className={`border-l border-gray-200 dark:border-slate-700 px-2 py-2 text-[11px] font-semibold ${m.isCurrent ? 'text-emerald-700 dark:text-emerald-300' : 'text-gray-500 dark:text-gray-400'}`}
+                  style={{ width: `${(m.days / totalDays) * 100}%` }}
+                >{m.label}</div>
+              ))}
+              {/* Today line marker */}
+              <div className="absolute top-0 bottom-0 w-px bg-red-500/70 z-[1] pointer-events-none"
+                style={{ left: `${(todayOffset / totalDays) * 100}%` }}
+                title={`Today — ${today.toLocaleDateString()}`} />
+            </div>
+          </div>
+
+          {/* Group rows */}
+          {groups.map((g) => (
+            <div key={g.animalGroup}>
+              {/* Group header */}
+              <div className="flex bg-[var(--surface-muted)] dark:bg-slate-800/30 border-b border-gray-200 dark:border-slate-700">
+                <div className="shrink-0 px-3 py-1.5 text-[11px] font-bold text-gray-600 dark:text-gray-300 uppercase tracking-wider"
+                  style={{ width: NAME_COL_WIDTH }}>
+                  {g.animalGroup}
+                  <span className="ml-1.5 font-normal text-gray-400">· {g.trials.length}</span>
+                </div>
+                <div className="flex-1 relative" />
+              </div>
+
+              {/* Trial rows */}
+              {g.trials.map((t) => {
+                const geom = barGeometry(t);
+                if (!geom) return null;
+                const stage = stageOf(t);
+                const colors = STAGE_COLOR[stage] ?? STAGE_COLOR['Pre-start'];
+                return (
+                  <div key={t.id}
+                    className="flex border-b border-gray-100 dark:border-slate-800 hover:bg-gray-50 dark:hover:bg-slate-800/30">
+                    <div className="shrink-0 px-3 py-2 min-w-0" style={{ width: NAME_COL_WIDTH }}>
+                      <button onClick={() => onEditTrial(t)}
+                        className="text-left w-full min-w-0 text-sm font-medium text-gray-900 dark:text-gray-100 hover:text-brand dark:hover:text-emerald-400 truncate block"
+                        title={t.name}>
+                        {t.name}
+                      </button>
+                      <div className="text-[10px] text-muted-fg truncate">{t.phase}</div>
+                    </div>
+                    <div className="flex-1 relative py-2">
+                      {/* Today marker (across each row for visual continuity) */}
+                      <div className="absolute top-0 bottom-0 w-px bg-red-500/60 z-[1] pointer-events-none"
+                        style={{ left: `${(todayOffset / totalDays) * 100}%` }} />
+                      {/* The bar */}
+                      <button
+                        onClick={() => onEditTrial(t)}
+                        className={`absolute top-1.5 bottom-1.5 rounded-md border px-2 flex items-center overflow-hidden text-[11px] font-medium shadow-sm hover:brightness-95 ${colors.bar} text-gray-800 dark:text-gray-100`}
+                        style={{ left: `${geom.leftPct}%`, width: `${geom.widthPct}%` }}
+                        title={`${t.name}\n${t.projectedStartDate} → ${t.projectedEndDate}\nStage: ${stage}`}
+                      >
+                        <span className="truncate">{stage}</span>
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ))}
+        </div>
+      </div>
+
+      <p className="text-[11px] text-muted-fg">
+        Only trials with both <strong>projected start</strong> and <strong>projected end</strong> dates appear here.
+        Edit a trial to set them. Red line = today. Click a bar to open the trial.
+      </p>
+    </div>
+  );
+}
+
 function Stat({ n, label, tone }: { n: number; label: string; tone?: 'green' | 'amber' }) {
   const cls = tone === 'green'
     ? 'bg-emerald-50 text-emerald-800 border border-emerald-200 dark:bg-emerald-900/30 dark:text-emerald-300'
@@ -706,6 +959,8 @@ function TrialModal({ initial, onClose, onSave }: {
   const [name, setName] = useState(initial?.name ?? '');
   const [animalGroup, setAnimalGroup] = useState<AnimalGroup>(initial?.animalGroup ?? 'Poultry');
   const [phase, setPhase] = useState<string>(initial?.phase ?? PHASES_BY_GROUP['Poultry'][0]);
+  const [projectedStart, setProjectedStart] = useState(initial?.projectedStartDate ?? '');
+  const [projectedEnd, setProjectedEnd] = useState(initial?.projectedEndDate ?? '');
 
   useEffect(() => {
     // When switching animal group, snap the phase to the first valid option
@@ -717,7 +972,11 @@ function TrialModal({ initial, onClose, onSave }: {
   function submit(e: React.FormEvent) {
     e.preventDefault();
     if (!name.trim()) return;
-    onSave({ id: initial?.id, name, animalGroup, phase });
+    onSave({
+      id: initial?.id, name, animalGroup, phase,
+      projectedStartDate: projectedStart || null,
+      projectedEndDate: projectedEnd || null,
+    });
   }
 
   return (
@@ -745,6 +1004,33 @@ function TrialModal({ initial, onClose, onSave }: {
           </Field>
         </div>
         <p className="text-[11px] text-gray-500">Choose Poultry/Swine for a trial that covers both animal groups. New trials begin as ongoing.</p>
+
+        {/* Projected dates — drive the Timeline tab. Leave blank
+            until the contract is signed; the Timeline deliberately
+            hides trials without both dates so marketing isn't
+            planning around speculative work. */}
+        <div className="pt-3 border-t border-gray-200 dark:border-slate-700">
+          <div className="text-xs font-semibold uppercase tracking-wide text-muted-fg mb-1">
+            Projected timeline
+            <span className="font-normal normal-case lowercase text-gray-400 ml-1.5">
+              — appears on the Timeline tab once both dates are set
+            </span>
+          </div>
+          <div className="grid grid-cols-2 gap-3">
+            <Field label="Projected start">
+              <input type="date" value={projectedStart} onChange={(e) => setProjectedStart(e.target.value)}
+                className="w-full border border-gray-300 dark:border-slate-600 dark:bg-slate-800 dark:text-gray-100 rounded-lg px-3 py-2 text-sm" />
+            </Field>
+            <Field label="Projected end">
+              <input type="date" value={projectedEnd} onChange={(e) => setProjectedEnd(e.target.value)}
+                className="w-full border border-gray-300 dark:border-slate-600 dark:bg-slate-800 dark:text-gray-100 rounded-lg px-3 py-2 text-sm" />
+            </Field>
+          </div>
+          <p className="text-[11px] text-gray-500 mt-1">
+            Populate only after the contract is signed. Trials without both dates don&apos;t show up on the Timeline.
+          </p>
+        </div>
+
         <ModalFooter onCancel={onClose} submitLabel={initial ? 'Save trial' : 'Save trial'} />
       </form>
       {/* Materials section — only renders when editing an existing trial
