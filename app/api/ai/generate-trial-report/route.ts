@@ -210,7 +210,7 @@ export async function buildTrialReportDocx(opts: {
   const scopeLabel = teams.map((t) => BUCKET_LABEL[t]).join(' · ');
   children.push(new Paragraph({
     alignment: AlignmentType.CENTER, spacing: { after: 100 },
-    children: [new TextRun({ text: 'Pathway Intermediates USA — Trial Tracker Report', bold: true, size: 32, font: 'Arial', color: '1a4731' })],
+    children: [new TextRun({ text: 'Pathway Intermediates Americas — Trial Tracker Report', bold: true, size: 32, font: 'Arial', color: '1a4731' })],
   }));
   children.push(new Paragraph({
     alignment: AlignmentType.CENTER, spacing: { after: 80 },

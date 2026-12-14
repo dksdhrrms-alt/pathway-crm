@@ -42,7 +42,7 @@ export async function POST(req: NextRequest) {
   // proper nouns, industry jargon, and reinforces English context.
   openaiForm.append(
     'prompt',
-    'This is a sales activity note for Pathway Intermediates USA, a livestock feed additive distributor serving poultry, swine, dairy, and beef customers across North and Latin America. Notes describe customer calls, meetings, follow-ups, samples, trials, pricing discussions, and integrator relationships. Common terms: Tyson, Pilgrim\'s, Cargill, JBS, Smithfield, integrator, complex, feed mill, nutritionist, broiler, layer, swine, ruminant.'
+    'This is a sales activity note for Pathway Intermediates Americas, a livestock feed additive distributor serving poultry, swine, dairy, and beef customers across North and Latin America. Notes describe customer calls, meetings, follow-ups, samples, trials, pricing discussions, and integrator relationships. Common terms: Tyson, Pilgrim\'s, Cargill, JBS, Smithfield, integrator, complex, feed mill, nutritionist, broiler, layer, swine, ruminant.'
   );
   openaiForm.append('response_format', 'json');
 

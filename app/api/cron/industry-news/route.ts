@@ -150,7 +150,7 @@ async function curateWithClaude(entries: RssEntry[]): Promise<ClaudePick[]> {
     snippet: e.description.slice(0, 400),
   }));
 
-  const prompt = `You are curating the home dashboard for Pathway Intermediates USA, a feed additive company selling to US livestock producers (poultry, swine, dairy, beef, aquaculture).
+  const prompt = `You are curating the home dashboard for Pathway Intermediates Americas, a feed additive company selling to US livestock producers (poultry, swine, dairy, beef, aquaculture).
 
 From the following ${compact.length} articles, pick the TOP 2 that are MOST useful for a feed additive sales rep — meaning the news directly affects:
   - Animal disease / biosecurity (creates demand for immune/health additives)

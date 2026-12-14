@@ -102,7 +102,7 @@ function buildHtml(
     <div style="max-width:600px;margin:0 auto;padding:20px;">
       <div style="background:#ffffff;border-radius:14px;padding:24px;">
         <div style="border-bottom:2px solid ${accent};padding-bottom:12px;margin-bottom:20px;">
-          <div style="font-size:20px;font-weight:800;color:${accent};">Pathway Intermediates USA</div>
+          <div style="font-size:20px;font-weight:800;color:${accent};">Pathway Intermediates Americas</div>
           <div style="font-size:15px;color:#111;margin-top:2px;">Good morning, ${esc(name)}.</div>
           <div style="font-size:12px;color:#9ca3af;">${esc(today)} · your daily brief</div>
         </div>

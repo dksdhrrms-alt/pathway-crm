@@ -382,7 +382,7 @@ async function generateMonogastricReport(
       properties: { page: { size: { orientation: PageOrientation.LANDSCAPE, width: 12240, height: 15840 }, margin: { top: 720, right: 720, bottom: 720, left: 720 } } },
       children: [
         // Title
-        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates USA - Monogastric Weekly Report', bold: true, size: 32, font: 'Arial', color: '1a4731' })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates Americas - Monogastric Weekly Report', bold: true, size: 32, font: 'Arial', color: '1a4731' })] }),
         new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 280 }, children: [new TextRun({ text: reportDate, size: 20, font: 'Arial', color: '888888' })] }),
 
         // Focus Activities box (2 columns)
@@ -637,7 +637,7 @@ async function generateRuminantReport(
     sections: [{
       properties: { page: { size: { orientation: PageOrientation.LANDSCAPE, width: 12240, height: 15840 }, margin: { top: 720, right: 720, bottom: 720, left: 720 } } },
       children: [
-        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates USA - Ruminant Weekly Report', bold: true, size: 32, font: 'Arial', color: RUM_GREEN })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates Americas - Ruminant Weekly Report', bold: true, size: 32, font: 'Arial', color: RUM_GREEN })] }),
         new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 280 }, children: [new TextRun({ text: reportDate, size: 20, font: 'Arial', color: '888888' })] }),
 
         // Focus box (single column)
@@ -891,7 +891,7 @@ async function generateLATAMReport(
     sections: [{
       properties: { page: { size: { orientation: PageOrientation.LANDSCAPE, width: 12240, height: 15840 }, margin: { top: 720, right: 720, bottom: 720, left: 720 } } },
       children: [
-        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates USA - LATAM Weekly Report', bold: true, size: 32, font: 'Arial', color: LATAM_COLOR })] }),
+        new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 120 }, children: [new TextRun({ text: 'Pathway Intermediates Americas - LATAM Weekly Report', bold: true, size: 32, font: 'Arial', color: LATAM_COLOR })] }),
         new Paragraph({ alignment: AlignmentType.CENTER, spacing: { after: 280 }, children: [new TextRun({ text: reportDate, size: 20, font: 'Arial', color: '888888' })] }),
 
         // Focus title only
@@ -1082,7 +1082,7 @@ export async function POST(request: Request) {
           })),
         ).slice(0, 20);
 
-        const focusPrompt = sanitize(`Write monthly focus points for Pathway Intermediates USA (livestock feed additives company) weekly report.\n\nOpen opportunities:\n${JSON.stringify(oppsSample)}\n\nWrite 2-3 bullet points for each team section.\nRespond ONLY with JSON (no markdown):\n{"poultry":"Poultry:\\n- bullet1\\n- bullet2","swine":"Swine:\\n- bullet1","ruminants":"Ruminants:\\n- bullet1\\n- bullet2","latam":"LATAM:\\n- bullet1\\n- bullet2"}`);
+        const focusPrompt = sanitize(`Write monthly focus points for Pathway Intermediates Americas (livestock feed additives company) weekly report.\n\nOpen opportunities:\n${JSON.stringify(oppsSample)}\n\nWrite 2-3 bullet points for each team section.\nRespond ONLY with JSON (no markdown):\n{"poultry":"Poultry:\\n- bullet1\\n- bullet2","swine":"Swine:\\n- bullet1","ruminants":"Ruminants:\\n- bullet1\\n- bullet2","latam":"LATAM:\\n- bullet1\\n- bullet2"}`);
 
         const focusRes = await fetch('https://api.anthropic.com/v1/messages', {
           method: 'POST',
@@ -1164,7 +1164,7 @@ export async function POST(request: Request) {
           }).join('\n') : 'No pending tasks';
 
           const teamName = TEAM_DISPLAY[team];
-          const prompt = sanitize(`You are a sales manager at Pathway Intermediates USA writing the weekly report for the ${teamName} team.
+          const prompt = sanitize(`You are a sales manager at Pathway Intermediates Americas writing the weekly report for the ${teamName} team.
 
 Below is the ACTUAL data from our CRM. Use these specific details in your summary - mention account names, contact names, deal values, and what was discussed.
 
@@ -1306,7 +1306,7 @@ IMPORTANT: Respond ONLY with valid JSON. No markdown, no explanation:
           // ── Title ──
           new Paragraph({
             alignment: AlignmentType.CENTER, spacing: { after: 160 },
-            children: [new TextRun({ text: 'Pathway Intermediates USA - Weekly Report', bold: true, size: 36, font: 'Arial', color: '1a4731' })],
+            children: [new TextRun({ text: 'Pathway Intermediates Americas - Weekly Report', bold: true, size: 36, font: 'Arial', color: '1a4731' })],
           }),
           new Paragraph({
             alignment: AlignmentType.CENTER, spacing: { after: 320 },

@@ -7,6 +7,7 @@ import { usePathname } from 'next/navigation';
 import { useSession, signOut } from 'next-auth/react';
 import { useMenuAccess } from '@/hooks/useMenuAccess';
 import { useUsers } from '@/lib/UserContext';
+import SantaHat from './SantaHat';
 import {
   Home, Building2, Users, Target, CheckSquare, BarChart3, DollarSign,
   ScanLine, Lightbulb, Archive, FlaskConical, Package, Settings, BookUser,
@@ -276,17 +277,24 @@ export default function Sidebar() {
         href="/dashboard"
         onClick={() => setMobileOpen(false)}
         className="px-4 py-5 border-b border-white/10 flex items-center justify-center gap-2.5 hover:bg-white/5 transition-colors"
-        aria-label="Pathway Intermediates USA — go to Home"
+        aria-label="Pathway Intermediates Americas — go to Home"
         title="Go to Home"
       >
-        {/* eslint-disable-next-line @next/next/no-img-element */}
-        <img src="/pathway-logo.png" alt=""
-          className="h-12 w-auto shrink-0 block select-none"
-          draggable={false} />
+        <div className="relative shrink-0">
+          {/* eslint-disable-next-line @next/next/no-img-element */}
+          <img src="/pathway-logo.png" alt=""
+            className="h-12 w-auto block select-none"
+            draggable={false} />
+          {/* SantaHat is self-gated — renders nothing outside the
+              Dec 1 → Jan 7 window or when the user opted out of
+              the holiday decor. Positioned over the top of the
+              "p" person figure in the logo. */}
+          <SantaHat />
+        </div>
         <div className="text-left">
           <span className="text-white font-bold text-base block" style={{ letterSpacing: '-0.3px', lineHeight: '1.2' }}>Pathway</span>
           <span className="text-white font-bold text-base block" style={{ letterSpacing: '-0.3px', lineHeight: '1.2' }}>Intermediates</span>
-          <span className="block mt-0.5 text-xs font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.6)' }}>USA</span>
+          <span className="block mt-0.5 text-xs font-medium tracking-widest uppercase" style={{ color: 'rgba(255,255,255,0.6)' }}>Americas</span>
         </div>
       </Link>
 

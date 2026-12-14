@@ -6,6 +6,8 @@ import QuickLogFAB from './QuickLogFAB';
 import GlobalSearch from './GlobalSearch';
 import CRMErrorToast from './CRMErrorToast';
 import AICopilotPanel from './AICopilotPanel';
+import HolidayDecor from './HolidayDecor';
+import HolidayFavicon from './HolidayFavicon';
 
 export default function LayoutShell({ children }: { children: React.ReactNode }) {
   const pathname = usePathname();
@@ -24,6 +26,12 @@ export default function LayoutShell({ children }: { children: React.ReactNode })
       <GlobalSearch />
       <AICopilotPanel />
       <CRMErrorToast />
+      {/* HolidayDecor / HolidayFavicon are self-gated — render
+          nothing outside the Dec 1 → Jan 7 window, nothing on
+          opted-out devices, and nothing when prefers-reduced-motion
+          is set (decor only). Safe to leave mounted year-round. */}
+      <HolidayDecor />
+      <HolidayFavicon />
     </>
   );
 }

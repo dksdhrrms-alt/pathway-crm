@@ -10,8 +10,8 @@ const geist = Geist({
 });
 
 export const metadata: Metadata = {
-  title: 'Pathway Intermediates USA – CRM',
-  description: 'CRM for Pathway Intermediates USA livestock feed additive sales',
+  title: 'Pathway Intermediates Americas – CRM',
+  description: 'CRM for Pathway Intermediates Americas livestock feed additive sales',
 };
 
 export default function RootLayout({

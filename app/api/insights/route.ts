@@ -15,7 +15,7 @@ export async function POST(request: Request) {
       return Response.json({ error: 'AI service not configured' }, { status: 500 });
     }
 
-    const prompt = `You are a sales analytics advisor for Pathway Intermediates USA, a livestock feed additive company.
+    const prompt = `You are a sales analytics advisor for Pathway Intermediates Americas, a livestock feed additive company.
 
 Here is the current CRM data summary for ${summary.year || new Date().getFullYear()}:
 - YTD Revenue: ${summary.ytdRevenue} (${summary.yoyGrowth} YoY growth)

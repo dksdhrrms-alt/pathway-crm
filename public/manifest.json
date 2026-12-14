@@ -1,7 +1,7 @@
 {
   "name": "Pathway Intermediates CRM",
   "short_name": "PI CRM",
-  "description": "Pathway Intermediates USA Sales CRM",
+  "description": "Pathway Intermediates Americas Sales CRM",
   "start_url": "/dashboard",
   "display": "standalone",
   "background_color": "#ffffff",

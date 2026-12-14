@@ -11,7 +11,7 @@ export interface Tenant {
 export const tenants: Tenant[] = [
   {
     id: 'tenant_001',
-    name: 'Pathway Intermediates USA',
+    name: 'Pathway Intermediates Americas',
     primaryColor: 'var(--brand)',
     industry: 'Livestock Feed Additives',
     logoInitials: 'PI',
