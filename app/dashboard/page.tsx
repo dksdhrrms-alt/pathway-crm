@@ -21,6 +21,7 @@ import NewOpportunityModal from '@/app/components/NewOpportunityModal';
 import NewAccountModal from '@/app/components/NewAccountModal';
 import NewContactModal from '@/app/components/NewContactModal';
 import AnnouncementPopup from '@/app/components/AnnouncementPopup';
+import HolidayGreeting from '@/app/components/HolidayGreeting';
 import {
   BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer,
   LineChart, Line, Legend,
@@ -276,6 +277,10 @@ export default function DashboardPage() {
         <div className="max-w-7xl mx-auto">
 
           {/* Urgent alert banner \u2014 replaced by My Focus panel */}
+
+          {/* Seasonal banner — self-gates on date + opt-out, renders
+              nothing outside Dec 1 → Jan 7. See lib/holiday.ts. */}
+          <HolidayGreeting firstName={userName.split(' ')[0]} />
 
           {/* ============ NEW HEADER ============ */}
           <div className="mt-6 mb-5 flex flex-wrap items-end justify-between gap-4">
