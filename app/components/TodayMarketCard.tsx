@@ -8,14 +8,16 @@
  * changes. YoY uses the closest-available row to the same date one
  * year ago; if we don't yet have a year of history we render '—'.
  *
- * Data is read straight from the `commodity_prices` table via the
- * client-side Supabase singleton; no API hop. We only need the latest
- * row, the closest prior trading day, and the closest one-year-ago
- * row per commodity, so we pull a small window (last 380 days) per
- * key in parallel.
+ * Data is fetched from `/api/commodity-prices` (server-side proxy that
+ * uses the Supabase service-role key); the browser never holds a
+ * database key directly. We pull a 400-day window so YoY and prior-day
+ * columns can be derived client-side.
+ *
+ * Pattern-C refactor (2026-12-16): was reading directly via the browser
+ * Supabase singleton; moved behind the API so anon-key exposure cannot
+ * leak this (or any other) table.
  */
 import { useEffect, useState } from 'react';
-import { supabase } from '@/lib/supabase';
 import {
   COMMODITIES,
   fmtPrice,
@@ -64,13 +66,13 @@ export default function TodayMarketCard() {
         // ~13 months window covers the YoY column (latest vs ~365d
         // ago + a buffer for weekends, holidays, and USDA's weekly
         // cadence). Still tiny — 5 commodities × ~290 rows worst case.
-        const since = new Date(Date.now() - 400 * 86400000).toISOString().split('T')[0];
-        const { data, error: err } = await supabase
-          .from('commodity_prices')
-          .select('commodity_key, date, price, unit, source')
-          .gte('date', since)
-          .order('date', { ascending: false });
-        if (err) throw err;
+        const res = await fetch('/api/commodity-prices?days=400', { cache: 'no-store' });
+        if (!res.ok) {
+          throw new Error(`commodity-prices API returned ${res.status}`);
+        }
+        const payload = (await res.json()) as { items?: unknown[]; error?: string };
+        if (payload.error) throw new Error(payload.error);
+        const data = payload.items ?? [];
 
         // Group by commodity key, then derive latest / previous / year-ago.
         const byKey = new Map<CommodityKey, PriceRow[]>();
