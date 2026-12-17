@@ -1,24 +1,16 @@
 /**
- * Directory — thin CRUD wrapper for the `directory_entries` table
- * (data-migration/45-directory.sql).
+ * Directory — client-side wrapper over /api/directory.
  *
- * The data model is tiny on purpose: name + title + email + phone +
- * birthday (month/day only). Year is excluded — the Daily Birthday
- * cron only needs month+day, and leaving out the year avoids
- * leaking age.
+ * Pattern-C refactor (2026-12-17): this module used to talk to Supabase
+ * directly from the browser via the anon key. It now calls the
+ * authenticated /api/directory routes, which run server-side with the
+ * service role key and NextAuth session gating. The exported shape is
+ * unchanged so the /directory page needs no edits beyond this file.
  *
- * `active` is a soft-delete flag so historical birthday emails /
- * audit logs can still tie back to the person. The UI exposes a
- * hard delete too for correcting typos.
+ * Server-side callers (the birthday-wish cron) do NOT use this module
+ * — they talk to Supabase directly with the service role key. Keep it
+ * that way: this file is for the browser.
  */
-
-import { createClient } from '@supabase/supabase-js';
-
-function sb() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
 
 export interface DirectoryEntry {
   id: string;
@@ -52,52 +44,55 @@ function asEntry(r: Row): DirectoryEntry {
   };
 }
 
-export async function listDirectory(opts: { includeInactive?: boolean } = {}): Promise<DirectoryEntry[]> {
-  let q = sb().from('directory_entries').select('*').order('last_name');
-  if (!opts.includeInactive) q = q.eq('active', true);
-  const { data, error } = await q;
-  if (error) throw error;
-  return (data as Row[]).map(asEntry);
+async function asError(res: Response): Promise<Error> {
+  const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(payload?.error || `request failed (${res.status})`);
+}
+
+export async function listDirectory(
+  opts: { includeInactive?: boolean } = {}
+): Promise<DirectoryEntry[]> {
+  const qs = opts.includeInactive ? '?includeInactive=1' : '';
+  const res = await fetch(`/api/directory${qs}`, { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: Row[] };
+  return (payload.items ?? []).map(asEntry);
 }
 
 export async function upsertDirectoryEntry(
   input: Partial<DirectoryEntry> & { firstName: string; lastName: string },
 ): Promise<DirectoryEntry> {
-  const payload: Record<string, unknown> = {
-    first_name: input.firstName.trim(),
-    last_name: input.lastName.trim(),
-    title: input.title?.trim() || null,
-    email: input.email?.trim().toLowerCase() || null,
-    phone: input.phone?.trim() || null,
-    birth_month: input.birthMonth ?? null,
-    birth_day: input.birthDay ?? null,
-    active: input.active ?? true,
-    updated_at: new Date().toISOString(),
-  };
-  if (input.id) payload.id = input.id;
-  const { data, error } = await sb()
-    .from('directory_entries').upsert(payload).select('*').single();
-  if (error) throw error;
-  return asEntry(data as Row);
+  const res = await fetch('/api/directory', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(input),
+  });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { item?: Row };
+  if (!payload.item) throw new Error('empty response from /api/directory');
+  return asEntry(payload.item);
 }
 
 /** Soft delete — flips `active` to false. Preferred over hard
  *  delete for "person left the company" so history is intact. */
 export async function deactivateDirectoryEntry(id: string): Promise<void> {
-  const { error } = await sb()
-    .from('directory_entries')
-    .update({ active: false, updated_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/directory/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ active: false }),
+  });
+  if (!res.ok) throw await asError(res);
 }
 
 /** Hard delete — row disappears. Use only for typos / duplicates. */
 export async function deleteDirectoryEntry(id: string): Promise<void> {
-  const { error } = await sb().from('directory_entries').delete().eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/directory/${encodeURIComponent(id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw await asError(res);
 }
 
-// ── Birthday helpers ──────────────────────────────────────────
+// ── Birthday helpers (pure functions, no network) ────────────
 
 /** `null` when birthday is unset, otherwise "Mar 23" style. */
 export function formatBirthday(month: number | null, day: number | null): string | null {
