@@ -9,8 +9,13 @@
  * that has rows — so the card never goes blank on the user.
  */
 import { useEffect, useState } from 'react';
-import { supabase } from '@/lib/supabase';
 import { fmtNewsTime } from '@/lib/news';
+
+// Pattern-C refactor (2026-12-17): this widget used to read industry_news
+// directly from the browser Supabase singleton. It now fetches through
+// /api/industry-news, which uses the server-side service role key and
+// gates on a NextAuth session — so the anon key no longer needs to reach
+// the browser at all.
 
 interface Row {
   id: string;
@@ -44,17 +49,14 @@ export default function IndustryNewsCard() {
     async function load() {
       try {
         // Grab the most recent surface_date with data and read its rows.
-        // Single query: order by date desc, take first 4 — handles 'today
-        // empty, yesterday has 2' and the typical 'today has 2' case
+        // Single query via API: order by date desc, take first 4 — handles
+        // 'today empty, yesterday has 2' and the typical 'today has 2' case
         // without a second round trip.
-        const { data, error: err } = await supabase
-          .from('industry_news')
-          .select('*')
-          .order('surface_date', { ascending: false })
-          .order('rank', { ascending: true })
-          .limit(4);
-        if (err) throw err;
-        const list = (data ?? []) as Row[];
+        const res = await fetch('/api/industry-news?limit=4', { cache: 'no-store' });
+        if (!res.ok) throw new Error(`industry-news API returned ${res.status}`);
+        const payload = (await res.json()) as { items?: Row[]; error?: string };
+        if (payload.error) throw new Error(payload.error);
+        const list = payload.items ?? [];
         if (list.length === 0) {
           if (!cancelled) {
             setRows([]);
