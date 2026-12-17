@@ -823,28 +823,27 @@ function UserPermissionsPanel({ users, onSave }: { users: import('@/lib/users').
     saveUserPerms(userPerms);
     saveUserDataVisibility(dataVis);
 
-    // Save to Supabase directly
+    // Pattern-C refactor (2026-12-17): used to delete + insert rows into
+    // user_permissions from the browser via the anon key. Now PUTs the
+    // full item list to /api/admin/user-permissions/[userId], which
+    // enforces admin role server-side and performs the replace with the
+    // service role key.
     try {
-      const { createClient } = await import('@supabase/supabase-js');
-      const sb = createClient(
-        process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-        process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-      );
-
-      // Delete existing
-      const { error: delErr } = await sb.from('user_permissions').delete().eq('user_id', userId);
-      console.log('[PERMS] Delete existing for', userId, 'error:', delErr);
-
-      // Insert non-default permissions
-      const toInsert = Object.entries(userPerms[userId] || {})
+      const items = Object.entries(userPerms[userId] || {})
         .filter(([, perm]) => perm !== 'default')
-        .map(([menuItem, permission]) => ({ user_id: userId, menu_item: menuItemToKey(menuItem), permission }));
+        .map(([menuItem, permission]) => ({
+          menuItem: menuItemToKey(menuItem),
+          permission,
+        }));
 
-      console.log('[PERMS] Inserting', toInsert.length, 'rows:', toInsert);
-
-      if (toInsert.length > 0) {
-        const { error: insErr } = await sb.from('user_permissions').insert(toInsert);
-        console.log('[PERMS] Insert error:', insErr);
+      const res = await fetch(`/api/admin/user-permissions/${encodeURIComponent(userId)}`, {
+        method: 'PUT',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ items }),
+      });
+      if (!res.ok) {
+        const err = (await res.json().catch(() => null)) as { error?: string } | null;
+        console.error('[PERMS] save failed:', err?.error || res.status);
       }
     } catch (e) { console.error('[PERMS] Failed:', e); }
 

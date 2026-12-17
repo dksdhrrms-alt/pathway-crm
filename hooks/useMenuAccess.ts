@@ -2,7 +2,11 @@
 
 import { useSession } from 'next-auth/react';
 import { useEffect, useState, useCallback } from 'react';
-import { supabase, supabaseEnabled } from '@/lib/supabase';
+
+// Pattern-C refactor (2026-12-17): used to read user_permissions straight
+// from the browser via the Supabase anon key. Now hits /api/me/permissions,
+// which runs server-side with the service role key and uses the NextAuth
+// session to resolve "me" — the anon key never needs to see this table.
 
 // `archive` is everyone's own personal log — included in every role's
 // default set so each user can always see their own activity history.
@@ -38,17 +42,22 @@ export function useMenuAccess() {
   const role = ((session?.user as { role?: string })?.role ?? '').toLowerCase().trim();
 
   const loadPerms = useCallback(async () => {
-    if (!userId || !supabaseEnabled) { setLoaded(true); return; }
+    if (!userId) { setLoaded(true); return; }
     try {
-      const { data } = await supabase.from('user_permissions').select('menu_item, permission').eq('user_id', userId);
-      const map: Record<string, string> = {};
-      data?.forEach((r) => {
-        // Normalize: "Sales Dashboard" → "sales_dashboard", "Sales" → "sales"
-        const key = r.menu_item.toLowerCase().replace(/ /g, '_');
-        map[key] = r.permission;
-      });
-      setOverrides(map);
-    } catch { /* */ }
+      const res = await fetch('/api/me/permissions', { cache: 'no-store' });
+      if (res.ok) {
+        const payload = (await res.json()) as {
+          items?: { menu_item: string; permission: string }[];
+        };
+        const map: Record<string, string> = {};
+        (payload.items ?? []).forEach((r) => {
+          // Normalize: "Sales Dashboard" → "sales_dashboard", "Sales" → "sales"
+          const key = r.menu_item.toLowerCase().replace(/ /g, '_');
+          map[key] = r.permission;
+        });
+        setOverrides(map);
+      }
+    } catch { /* silent — hook has to fail open to 'role defaults' */ }
     setLoaded(true);
   }, [userId]);
 

@@ -769,25 +769,22 @@ function NoAccessPanel({
     let cancelled = false;
     (async () => {
       try {
-        const { createClient } = await import('@supabase/supabase-js');
-        const url = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-        const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
-        if (!url || !key) {
-          if (!cancelled) { setQueryErr('Supabase env not configured — permissions can\'t load.'); setChecking(false); }
-          return;
-        }
         if (!userId) {
           if (!cancelled) { setQueryErr('Not signed in (no user id in session).'); setChecking(false); }
           return;
         }
-        const sb = createClient(url, key, { auth: { persistSession: false } });
-        const { data, error } = await sb
-          .from('user_permissions')
-          .select('menu_item, permission')
-          .eq('user_id', userId);
+        // Pattern-C refactor: read permissions via the server rather
+        // than the browser-side Supabase anon key.
+        const res = await fetch('/api/me/permissions', { cache: 'no-store' });
         if (cancelled) return;
-        if (error) { setQueryErr(error.message); setChecking(false); return; }
-        setRows((data || []) as Row[]);
+        if (!res.ok) {
+          const err = (await res.json().catch(() => null)) as { error?: string } | null;
+          setQueryErr(err?.error || `request failed (${res.status})`);
+          setChecking(false);
+          return;
+        }
+        const payload = (await res.json()) as { items?: Row[] };
+        setRows(payload.items ?? []);
         setChecking(false);
       } catch (e) {
         if (!cancelled) { setQueryErr(e instanceof Error ? e.message : String(e)); setChecking(false); }
