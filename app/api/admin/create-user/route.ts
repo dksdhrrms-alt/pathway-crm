@@ -1,13 +1,15 @@
 import { NextResponse } from 'next/server';
 import bcrypt from 'bcryptjs';
-import { createClient } from '@supabase/supabase-js';
+// Pattern-C Phase 4 fix: previously built a Supabase client at module
+// top-level using NEXT_PUBLIC_SUPABASE_ANON_KEY. Vercel's build phase
+// imports every API route to collect page data, and after we removed
+// NEXT_PUBLIC_SUPABASE_ANON_KEY from env the module-level createClient
+// call threw "supabaseKey is required." and killed the whole build.
+// Switched to sbServer (lazy, service-role, server-only) so nothing
+// runs at import time.
+import { sbServer } from '@/lib/supabaseServer';
 import { requireAdmin } from '@/lib/api-auth';
 import { parseBody, AdminCreateUserBodySchema } from '@/lib/validation';
-
-const supabase = createClient(
-  process.env.NEXT_PUBLIC_SUPABASE_URL || '',
-  process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || ''
-);
 
 export const dynamic = 'force-dynamic';
 
@@ -19,6 +21,7 @@ export async function POST(request: Request) {
   if (vErr) return vErr;
 
   const { name, email, password, phone, role: userRole, status } = data;
+  const supabase = sbServer();
 
   const { data: existing } = await supabase
     .from('users').select('id').eq('email', email).single();
