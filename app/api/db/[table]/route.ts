@@ -55,6 +55,7 @@ const TABLE_ALLOWLIST = new Set<string>([
   'rnd_budgets',
   'rnd_expenses',
   'budget_teams',
+  'budget_plans',
   'projects',
   'comments',
   'product_library_links',

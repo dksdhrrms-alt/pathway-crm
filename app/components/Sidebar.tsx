@@ -83,7 +83,7 @@ export default function Sidebar() {
   // user is already on one of the child routes so they don't have to
   // click it back open on every navigation.
   const [rndMarketingOpen, setRndMarketingOpen] = useState(
-    pathname.startsWith('/rnd') || pathname.startsWith('/trials'),
+    pathname.startsWith('/rnd') || pathname.startsWith('/marketing-budget') || pathname.startsWith('/trials'),
   );
   // Products parent menu — expandable, admin-curated list of external
   // Product catalog — sidebar shows the admin-curated product list.
@@ -230,6 +230,8 @@ export default function Sidebar() {
     '/opportunities': 'opportunities', '/tasks': 'tasks',
     '/archive': 'archive',
     '/rnd': 'rnd',
+    '/rnd-budget': 'rnd_budget',
+    '/marketing-budget': 'marketing_budget',
     '/trials': 'trials',
     '/reports': 'reports',
     '/insights': 'insights', '/scan-card': 'contacts', '/sales': 'sales',
@@ -384,36 +386,47 @@ export default function Sidebar() {
         )}
 
         {/* R&D / Marketing — expandable parent. Sub-items:
-              · Budget Tracker → /rnd    (R&D + Event budget grid)
-              · Trial Tracker  → /trials (weekly trial updates +
-                                          auto-fed Weekly Report)
-            Replaced the old "Project Tracker" Gantt view (see
-            data-migration/36 CASCADE drop of `projects`). */}
-        {(canAccess('rnd') || canAccess('trials')) && (
+              · R&D Budget       → /rnd-budget       (per-team monthly plan vs spend)
+              · Marketing Budget → /marketing-budget (same grid, marketing scope)
+              · Trial Tracker    → /trials           (weekly trial updates + Weekly Report)
+            2026-12-17: split the old single "Budget Tracker" (/rnd) into
+            two scoped pages so each department sees only its own dollars. */}
+        {(canAccess('rnd_budget') || canAccess('marketing_budget') || canAccess('trials')) && (
           <div>
             <button
               onClick={() => setRndMarketingOpen(!rndMarketingOpen)}
               className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-lg text-sm font-medium transition-all ${
-                pathname.startsWith('/rnd') || pathname.startsWith('/trials') ? 'bg-white/15 text-white' : 'text-white/60 hover:bg-white/10 hover:text-white'
+                pathname.startsWith('/rnd') || pathname.startsWith('/marketing-budget') || pathname.startsWith('/trials') ? 'bg-white/15 text-white' : 'text-white/60 hover:bg-white/10 hover:text-white'
               }`}
             >
               <RndIcon />
               <span>R&amp;D / Marketing</span>
-              <svg className={`w-4 h-4 ml-auto transition-transform ${rndMarketingOpen || pathname.startsWith('/rnd') || pathname.startsWith('/trials') ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
+              <svg className={`w-4 h-4 ml-auto transition-transform ${rndMarketingOpen || pathname.startsWith('/rnd') || pathname.startsWith('/marketing-budget') || pathname.startsWith('/trials') ? 'rotate-180' : ''}`} fill="none" viewBox="0 0 24 24" stroke="currentColor">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M19 9l-7 7-7-7" />
               </svg>
             </button>
-            {(rndMarketingOpen || pathname.startsWith('/rnd') || pathname.startsWith('/trials')) && (
+            {(rndMarketingOpen || pathname.startsWith('/rnd') || pathname.startsWith('/marketing-budget') || pathname.startsWith('/trials')) && (
               <div className="ml-8 mt-1 space-y-0.5">
-                {canAccess('rnd') && (
+                {canAccess('rnd_budget') && (
                   <Link
-                    href="/rnd"
+                    href="/rnd-budget"
                     onClick={() => setMobileOpen(false)}
                     className={`block px-3 py-1.5 rounded-md text-sm transition-all ${
-                      pathname === '/rnd' || pathname.startsWith('/rnd/') ? 'bg-white/15 text-white font-medium' : 'text-white/50 hover:text-white hover:bg-white/5'
+                      pathname === '/rnd-budget' || pathname.startsWith('/rnd-budget/') || pathname === '/rnd' ? 'bg-white/15 text-white font-medium' : 'text-white/50 hover:text-white hover:bg-white/5'
                     }`}
                   >
-                    Budget Tracker
+                    R&amp;D Budget
+                  </Link>
+                )}
+                {canAccess('marketing_budget') && (
+                  <Link
+                    href="/marketing-budget"
+                    onClick={() => setMobileOpen(false)}
+                    className={`block px-3 py-1.5 rounded-md text-sm transition-all ${
+                      pathname === '/marketing-budget' || pathname.startsWith('/marketing-budget/') ? 'bg-white/15 text-white font-medium' : 'text-white/50 hover:text-white hover:bg-white/5'
+                    }`}
+                  >
+                    Marketing Budget
                   </Link>
                 )}
                 {canAccess('trials') && (

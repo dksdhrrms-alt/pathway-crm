@@ -13,17 +13,17 @@ import { useEffect, useState, useCallback } from 'react';
 // Admin/CEO/etc. additionally get a user picker on the Archive page to
 // view other people's archives (gated server-side / page-side, not here).
 const ROLE_DEFAULTS: Record<string, Set<string>> = {
-  administrative_manager: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'marketing', 'marketing_approver', 'admin']),
-  admin: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'marketing', 'marketing_approver', 'admin']),
-  ceo: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'marketing', 'marketing_approver', 'admin']),
-  coo: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory']),
+  administrative_manager: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'rnd_budget', 'marketing_budget', 'marketing', 'marketing_approver', 'admin']),
+  admin: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'rnd_budget', 'marketing_budget', 'marketing', 'marketing_approver', 'admin']),
+  ceo: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'rnd_budget', 'marketing_budget', 'marketing', 'marketing_approver', 'admin']),
+  coo: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'inventory', 'directory', 'rnd_budget', 'marketing_budget']),
   sales_director: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'sales', 'sales_dashboard', 'directory']),
   sales: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'directory']),
-  marketing: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'marketing', 'directory']),
+  marketing: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'marketing', 'directory', 'marketing_budget']),
   // Technical Manager — same surface as marketing (R&D + Reports +
-  // Insights) plus full CRM access. Not granted /admin or sales_dashboard
-  // by default; can still be unlocked per-user via user_permissions.
-  technical_manager: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'directory']),
+  // Insights) plus full CRM access. Also gets R&D Budget by default
+  // since the R&D budget is their operational responsibility.
+  technical_manager: new Set(['home', 'accounts', 'contacts', 'opportunities', 'tasks', 'archive', 'rnd', 'trials', 'reports', 'insights', 'directory', 'rnd_budget']),
   // Intern — deliberately narrow. Accounts + Contacts only, plus
   // their own Archive (every role gets that). No Home/Dashboard,
   // no Opportunities/Tasks pipeline visibility, nothing further.
