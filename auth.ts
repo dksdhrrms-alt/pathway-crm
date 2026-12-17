@@ -1,6 +1,9 @@
 import NextAuth from 'next-auth';
 import Credentials from 'next-auth/providers/credentials';
-import { createClient } from '@supabase/supabase-js';
+// Pattern-C Phase 4: switched the authorize() DB access from a
+// NEXT_PUBLIC anon-key client to the server-only service-role client.
+// NextAuth never runs in the browser, so this is strictly safer.
+import { sbServer } from '@/lib/supabaseServer';
 import { verifyAndUpgradePassword } from '@/lib/auth-utils';
 
 export const { handlers, auth, signIn, signOut } = NextAuth({
@@ -16,20 +19,7 @@ export const { handlers, auth, signIn, signOut } = NextAuth({
           const password = credentials?.password as string || '';
           if (!email || !password) return null;
 
-          // Server-side env vars first, fall back to NEXT_PUBLIC_ vars.
-          const supabaseUrl =
-            process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-          const supabaseKey =
-            process.env.SUPABASE_ANON_KEY ||
-            process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
-            '';
-
-          if (!supabaseUrl || !supabaseKey) {
-            console.error('[AUTH] Supabase env vars not configured');
-            return null;
-          }
-
-          const sb = createClient(supabaseUrl, supabaseKey);
+          const sb = sbServer();
 
           const { data: user, error } = await sb
             .from('users')

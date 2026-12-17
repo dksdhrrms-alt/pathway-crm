@@ -1,6 +1,11 @@
-import { supabase, supabaseEnabled } from './supabase';
+// Pattern-C Phase 4: switched to the server-only service-role client.
+// Seeding is an admin-only server action; the browser anon key is gone.
+import 'server-only';
+import { sbServer } from './supabaseServer';
 import { initialAccounts, initialContacts, initialOpportunities, initialActivities, initialTasks } from './data';
 import { users as mockUsers } from './users';
+
+const supabaseEnabled = true;
 
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 function toSnake(obj: any): Record<string, unknown> {
@@ -16,6 +21,10 @@ export async function seedDatabase(): Promise<{ ok: boolean; message: string }> 
   if (!supabaseEnabled) {
     return { ok: false, message: 'Supabase is not configured. Add NEXT_PUBLIC_SUPABASE_URL and NEXT_PUBLIC_SUPABASE_ANON_KEY to .env.local' };
   }
+
+  // Created per call (not at module load) so `next build` doesn't need
+  // the service-role key just to collect page data for /api/seed.
+  const supabase = sbServer();
 
   try {
     // Check if data already exists

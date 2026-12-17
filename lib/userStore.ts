@@ -1,9 +1,16 @@
 /**
  * Unified user store.
  * Uses Supabase when configured, falls back to file-based store.
+ *
+ * Pattern-C Phase 4: this module is server-only (it uses `require('fs')`
+ * for the fallback) and now uses the service-role Supabase client
+ * directly instead of the browser anon-key wrapper.
  */
+import 'server-only';
 import { users as mockUsers, AppUser } from './users';
-import { supabase, supabaseEnabled } from './supabase';
+import { sbServer } from './supabaseServer';
+
+const supabaseEnabled = true;
 
 // ── File-based fallback (only used when Supabase is not configured) ─────────
 
@@ -50,7 +57,7 @@ function saveFileStore() {
 
 export async function getStoreUsersAsync(): Promise<AppUser[]> {
   if (supabaseEnabled) {
-    const { data } = await supabase.from('users').select('*');
+    const { data } = await sbServer().from('users').select('*');
     if (data && data.length > 0) {
       return data.map((r) => ({
         id: r.id,
@@ -94,7 +101,7 @@ export function addStoreUser(user: AppUser): boolean {
 
   // Also insert into Supabase if configured
   if (supabaseEnabled) {
-    supabase.from('users').insert({
+    sbServer().from('users').insert({
       id: user.id,
       name: user.name,
       email: user.email,
@@ -129,7 +136,7 @@ export function updateStoreUser(id: string, updates: Partial<AppUser>): boolean 
     if (updates.status !== undefined) dbUpdates.status = updates.status;
     if (updates.profilePhoto !== undefined) dbUpdates.profile_photo = updates.profilePhoto;
     if (updates.trialAccessTeams !== undefined) dbUpdates.trial_access_teams = updates.trialAccessTeams;
-    supabase.from('users').update(dbUpdates).eq('id', id).then();
+    sbServer().from('users').update(dbUpdates).eq('id', id).then();
   }
 
   return true;

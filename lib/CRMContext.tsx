@@ -9,9 +9,14 @@ import {
   dbGetTasks, dbCreateTask, dbUpdateTask, dbDeleteTask,
   dbGetActivities, dbCreateActivity, dbDeleteActivity, dbUpdateActivity,
   dbGetSaleRecords, dbGetUploadHistory, dbGetAccountBudgets,
-  toCamel,
 } from './db';
-import { supabase, supabaseEnabled } from './supabase';
+// Pattern-C Phase 4 (2026-12-17): removed supabase + supabaseEnabled
+// imports. The realtime subscription they used to power (see the
+// removed useEffect below) required an anon key in the browser bundle,
+// which was the last remaining leak path for the DB credential. Other
+// users' changes now surface on manual refresh instead; a server-side
+// SSE/polling layer can bring auto-refresh back later without bringing
+// the anon key back.
 import type { SaleRecord, UploadHistoryEntry } from './excelParser';
 import { cacheGet, cacheSet, CACHE_KEYS } from './cache';
 
@@ -182,9 +187,16 @@ export function CRMProvider({ children }: { children: React.ReactNode }) {
 
     // Budgets table is optional (older deployments). Best-effort.
     try {
-      const { supabase: sb } = await import('./supabase');
-      const { data: budgets } = await sb.from('sales_budgets').select('*');
-      setSalesBudgets(budgets || []);
+      const res = await fetch('/api/db/sales_budgets', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'select' }),
+      });
+      if (res.ok) {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        const { items } = (await res.json()) as { items?: any[] };
+        setSalesBudgets(items || []);
+      }
     } catch { /* tolerated */ }
   }, []);
 
@@ -199,64 +211,19 @@ export function CRMProvider({ children }: { children: React.ReactNode }) {
   // each event into local state. The merge is idempotent: if the row is
   // already present (because *we* inserted it optimistically a moment ago),
   // we skip or replace instead of duplicating.
-  useEffect(() => {
-    if (!supabaseEnabled) return;
-
-    type RealtimePayload<T> = { new: Record<string, unknown> | null; old: Record<string, unknown> | null; eventType: 'INSERT' | 'UPDATE' | 'DELETE' };
-
-    function makeHandler<T extends { id: string }>(
-      setter: React.Dispatch<React.SetStateAction<T[]>>
-    ) {
-      return (payload: RealtimePayload<T>) => {
-        if (payload.eventType === 'DELETE') {
-          const id = (payload.old?.id as string) || '';
-          if (!id) return;
-          setter((prev) => prev.filter((row) => row.id !== id));
-          return;
-        }
-        if (!payload.new) return;
-        const row = toCamel(payload.new) as unknown as T;
-        if (!row.id) return;
-        if (payload.eventType === 'INSERT') {
-          setter((prev) => {
-            // Optimistic update may already have inserted this id — dedupe.
-            if (prev.some((r) => r.id === row.id)) {
-              return prev.map((r) => (r.id === row.id ? { ...r, ...row } : r));
-            }
-            return [row, ...prev];
-          });
-        } else {
-          // UPDATE
-          setter((prev) => prev.map((r) => (r.id === row.id ? { ...r, ...row } : r)));
-        }
-      };
-    }
-
-    const channel = supabase
-      .channel('crm-shared-state')
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'accounts' }, makeHandler<Account>(setAccounts))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'contacts' }, makeHandler<Contact>(setContacts))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'opportunities' }, makeHandler<Opportunity>(setOpportunities))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'tasks' }, makeHandler<Task>(setTasks))
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      .on('postgres_changes' as any, { event: '*', schema: 'public', table: 'activities' }, makeHandler<Activity>(setActivities))
-      .subscribe((status) => {
-        if (status === 'SUBSCRIBED') {
-          // eslint-disable-next-line no-console
-          console.log('[CRM] Realtime subscribed');
-        } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
-          console.warn('[CRM] Realtime status:', status);
-        }
-      });
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, []);
+  // ── Realtime subscription — removed in Pattern-C Phase 4 (2026-12-17)
+  //
+  // The previous version kept a Supabase Realtime channel open from the
+  // browser so inserts/updates/deletes from other users would stream in
+  // and merge with the local state. That required an anon-key
+  // Supabase client in the browser bundle, which was the last remaining
+  // leak path.
+  //
+  // To close that path we dropped the subscription entirely. Users now
+  // see other people's changes on next page load / manual refresh,
+  // which is how most CRMs behave. A later pass can bring auto-refresh
+  // back via a server-side SSE or short-interval polling layer that
+  // doesn't require the anon key in the browser.
 
   // ── CRUD with optimistic updates ────────────────────────────────────────
 
