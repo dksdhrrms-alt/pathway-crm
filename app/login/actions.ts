@@ -3,7 +3,9 @@
 import { signIn } from '@/auth';
 import { AuthError } from 'next-auth';
 import { verifyAndUpgradePassword, verifyPassword } from '@/lib/auth-utils';
-import { supabase, supabaseEnabled } from '@/lib/supabase';
+// Pattern-C refactor: server action — use the server-only Supabase
+// client (service role key) instead of the browser anon-key client.
+import { sbServer } from '@/lib/supabaseServer';
 
 export async function authenticate(
   _prevState: string | undefined,
@@ -17,8 +19,8 @@ export async function authenticate(
   let userRole = '';
 
   // Try Supabase first.
-  if (supabaseEnabled) {
-    const { data: dbUser } = await supabase
+  {
+    const { data: dbUser } = await sbServer()
       .from('users')
       .select('*')
       .eq('email', email.toLowerCase().trim())

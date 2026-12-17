@@ -7,7 +7,10 @@ import { useCRM } from '@/lib/CRMContext';
 import { useUsers } from '@/lib/UserContext';
 import { generateId } from '@/lib/data';
 import { parseExcelFile, findDuplicates, generateTemplate, SaleRecord, UploadHistoryEntry } from '@/lib/excelParser';
-import { supabaseEnabled } from '@/lib/supabase';
+// Pattern-C refactor: pulled `supabaseEnabled` from @/lib/db (the
+// browser-safe wrapper) so this page no longer transitively imports
+// the browser anon-key client.
+import { supabaseEnabled } from '@/lib/db';
 import TopBar from '@/app/components/TopBar';
 import Toast from '@/app/components/Toast';
 

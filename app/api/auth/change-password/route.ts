@@ -1,7 +1,10 @@
 import { NextResponse } from 'next/server';
 import { z } from 'zod';
 import { auth } from '@/auth';
-import { dbGetUserByEmail, dbUpdateUser } from '@/lib/db';
+// Pattern-C refactor (2026-12-17): switched from lib/db (browser proxy
+// that scrubs the password column) to lib/dbServer so we can actually
+// read the password hash to verify the current password.
+import { dbGetUserByEmailServer as dbGetUserByEmail, dbUpdateUserServer as dbUpdateUser } from '@/lib/dbServer';
 import { verifyPassword, hashPassword } from '@/lib/auth-utils';
 import { parseBody } from '@/lib/validation';
 

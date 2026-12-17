@@ -12,7 +12,9 @@
  */
 
 import { useEffect, useMemo, useState } from 'react';
-import { createClient } from '@supabase/supabase-js';
+// Pattern-C refactor (2026-12-17): used to pull sale_records directly
+// from the browser via the Supabase anon key. Now goes through
+// /api/db/sale_records (service role + session).
 import type { Activity, Opportunity } from '@/lib/data';
 import type { AppUser } from '@/lib/users';
 import { computePace, fmtRate, trendGlyph, type PaceRow } from '@/lib/prospectingPace';
@@ -70,23 +72,31 @@ export default function ProspectingPaceCard({
   const [ytdRecords, setYtdRecords] = useState<{ ownerName: string; amount: number }[]>([]);
   useEffect(() => {
     let cancelled = false;
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
-    if (!url || !key) return;
-    const sb = createClient(url, key, { auth: { persistSession: false } });
     const yearStart = `${new Date().getFullYear()}-01-01`;
     // sale_records.date is stored as TEXT (YYYY-MM-DD) — string
     // comparison works because the format is lexicographic.
-    sb.from('sale_records')
-      .select('owner_name, amount, date')
-      .gte('date', yearStart)
-      .then(({ data }) => {
-        if (cancelled || !data) return;
-        setYtdRecords(data.map((r: { owner_name?: string | null; amount?: number | null }) => ({
+    (async () => {
+      try {
+        const res = await fetch('/api/db/sale_records', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            action: 'select',
+            columns: 'owner_name, amount, date',
+            filters: [{ col: 'date', op: 'gte', val: yearStart }],
+          }),
+        });
+        if (!res.ok) return;
+        const payload = (await res.json()) as {
+          items?: { owner_name?: string | null; amount?: number | null }[];
+        };
+        if (cancelled || !payload.items) return;
+        setYtdRecords(payload.items.map((r) => ({
           ownerName: (r.owner_name || '').trim().toLowerCase(),
           amount: Number(r.amount) || 0,
         })));
-      });
+      } catch { /* silent — card still renders without YTD column */ }
+    })();
     return () => { cancelled = true; };
   }, []);
 

@@ -1,4 +1,7 @@
-import { supabase, supabaseEnabled } from './supabase';
+// Pattern-C refactor (2026-12-17): used to read / write sales_budgets
+// straight from the browser via the Supabase anon key. All reads +
+// writes now go through /api/db/sales_budgets (service role + session).
+import { supabaseEnabled } from './db';
 
 export type BudgetCategory = 'all' | 'monogastrics' | 'ruminants' | 'latam' | 'familyb2b' | 'swine';
 
@@ -25,20 +28,35 @@ function saveLocal(entries: BudgetEntry[]) {
   try { localStorage.setItem(storageKey(), JSON.stringify(entries)); } catch { /* */ }
 }
 
+type RawRow = {
+  id: string; year: number | string; month: number | string;
+  category: string; budget_amount: number | string;
+};
+
+async function dbSelectBudgets(
+  year: number, category: BudgetCategory,
+): Promise<RawRow[]> {
+  const res = await fetch('/api/db/sales_budgets', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'select',
+      filters: [
+        { col: 'year', op: 'eq', val: year },
+        { col: 'category', op: 'eq', val: category.toLowerCase() },
+      ],
+    }),
+  });
+  if (!res.ok) throw new Error(`budgets select failed (${res.status})`);
+  const payload = (await res.json()) as { items?: RawRow[] };
+  return payload.items ?? [];
+}
+
 export async function getBudgets(year: number, category: BudgetCategory): Promise<BudgetEntry[]> {
   if (supabaseEnabled) {
     try {
-      const { data, error } = await supabase
-        .from('sales_budgets')
-        .select('*')
-        .eq('year', year)
-        .eq('category', category.toLowerCase());
-
-      if (error) {
-        console.error('[BUDGET] Supabase error:', error.message);
-      }
-
-      if (data && data.length > 0) {
+      const data = await dbSelectBudgets(year, category);
+      if (data.length > 0) {
         const mapped = data.map((r) => ({
           id: r.id,
           year: Number(r.year),
@@ -46,28 +64,9 @@ export async function getBudgets(year: number, category: BudgetCategory): Promis
           category: String(r.category) as BudgetCategory,
           budgetAmount: Number(r.budget_amount) || 0,
         }));
-        // Also cache locally
         const existing = loadLocal().filter((b) => !(b.year === year && b.category === category));
         saveLocal([...existing, ...mapped]);
         return mapped;
-      }
-
-      // If no data found with exact match, try ilike for case-insensitive
-      const { data: data2 } = await supabase
-        .from('sales_budgets')
-        .select('*')
-        .eq('year', year)
-        .ilike('category', category);
-
-      if (data2 && data2.length > 0) {
-        console.log(`[BUDGET] Found ${data2.length} budgets via ilike for ${category}`);
-        return data2.map((r) => ({
-          id: r.id,
-          year: Number(r.year),
-          month: Number(r.month),
-          category: String(r.category) as BudgetCategory,
-          budgetAmount: Number(r.budget_amount) || 0,
-        }));
       }
     } catch (err) {
       console.error('[BUDGET] Fetch error:', err);
@@ -87,9 +86,16 @@ export async function setBudget(year: number, month: number, category: BudgetCat
   saveLocal(all);
 
   if (supabaseEnabled) {
-    await supabase.from('sales_budgets').upsert({
-      id: entry.id, year, month, category, budget_amount: amount,
-    }, { onConflict: 'id' });
+    await fetch('/api/db/sales_budgets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        action: 'upsert',
+        row: { id: entry.id, year, month, category, budget_amount: amount },
+        onConflict: 'id',
+        returning: false,
+      }),
+    });
   }
 }
 

@@ -1,5 +1,6 @@
+import 'server-only';
 import bcrypt from 'bcryptjs';
-import { supabase, supabaseEnabled } from '@/lib/supabase';
+import { sbServer } from '@/lib/supabaseServer';
 
 const BCRYPT_PREFIX_REGEX = /^\$2[abxy]\$/;
 const BCRYPT_ROUNDS = 12;
@@ -60,10 +61,10 @@ export async function verifyAndUpgradePassword(
   const match = plainPassword === storedPassword;
   if (!match) return false;
 
-  if (supabaseEnabled && userId) {
+  if (userId) {
     try {
       const newHash = await hashPassword(plainPassword);
-      const { error } = await supabase
+      const { error } = await sbServer()
         .from('users')
         .update({ password: newHash })
         .eq('id', userId);

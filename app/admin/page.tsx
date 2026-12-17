@@ -589,10 +589,21 @@ export default function AdminPage() {
                           <select value={(user as { team?: string }).team || ''} onChange={async (e) => {
                             const newTeam = e.target.value;
                             updateUserById(user.id, { team: newTeam } as Partial<Pick<import('@/lib/users').AppUser, 'role' | 'status' | 'name' | 'phone' | 'profilePhoto'>>);
+                            // Pattern-C refactor: used to UPDATE users directly from
+                            // the browser via the Supabase anon key. Now goes through
+                            // /api/db/users (service role, session-gated).
                             try {
-                              const { createClient } = await import('@supabase/supabase-js');
-                              const sb = createClient(process.env.NEXT_PUBLIC_SUPABASE_URL || '', process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '');
-                              await sb.from('users').update({ team: newTeam }).eq('id', user.id);
+                              const res = await fetch('/api/db/users', {
+                                method: 'POST',
+                                headers: { 'Content-Type': 'application/json' },
+                                body: JSON.stringify({
+                                  action: 'update',
+                                  patch: { team: newTeam },
+                                  filters: [{ col: 'id', op: 'eq', val: user.id }],
+                                  returning: false,
+                                }),
+                              });
+                              if (!res.ok) throw new Error(`update failed ${res.status}`);
                               setToast(`${user.name}'s team updated`);
                             } catch { setToast('Failed to update team'); }
                           }} className="text-xs border border-gray-200 dark:border-slate-600 dark:bg-slate-800 dark:text-gray-100 rounded-lg px-2 py-1.5 focus:outline-none focus:ring-2 focus:ring-green-500 bg-white">

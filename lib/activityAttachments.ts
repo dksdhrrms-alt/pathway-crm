@@ -1,22 +1,8 @@
 /**
- * Activity attachments — upload + list + delete helpers for files
- * attached to an Activity. Follows the same pattern as
- * lib/productCatalog.ts (upload → public URL → write row linking the
- * two). Kept in its own file so lib/db.ts stays small.
- *
- * Storage bucket + schema are set up in
- *   data-migration/30-activity-attachments.sql
+ * Activity attachments — browser-side wrapper over
+ * /api/activity-attachments. Pattern-C refactor (2026-12-17).
+ * Public export shape unchanged.
  */
-
-import { createClient } from '@supabase/supabase-js';
-
-function sb() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
-
-const BUCKET = 'activity-attachments';
 
 export interface ActivityAttachment {
   id: string;
@@ -56,6 +42,11 @@ function asRow(r: Row): ActivityAttachment {
   };
 }
 
+async function asError(res: Response): Promise<Error> {
+  const p = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(p?.error || `request failed (${res.status})`);
+}
+
 /** Format bytes as a short human-readable string (12 KB / 3.4 MB). */
 export function fmtBytes(n: number): string {
   if (!n || n < 1024) return `${n || 0} B`;
@@ -63,93 +54,55 @@ export function fmtBytes(n: number): string {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-/** List attachments for one activity. */
 export async function listActivityAttachments(activityId: string): Promise<ActivityAttachment[]> {
   if (!activityId) return [];
-  const { data, error } = await sb()
-    .from('activity_attachments')
-    .select('*')
-    .eq('activity_id', activityId)
-    .order('created_at');
-  if (error) throw error;
-  return (data as Row[]).map(asRow);
+  const res = await fetch(
+    `/api/activity-attachments?activityId=${encodeURIComponent(activityId)}`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: Row[] };
+  return (payload.items ?? []).map(asRow);
 }
 
-/** Fetch attachments for several activities at once (timeline view). */
 export async function listAttachmentsFor(activityIds: string[]): Promise<Map<string, ActivityAttachment[]>> {
   const map = new Map<string, ActivityAttachment[]>();
   if (activityIds.length === 0) return map;
-  const { data, error } = await sb()
-    .from('activity_attachments')
-    .select('*')
-    .in('activity_id', activityIds)
-    .order('created_at');
-  if (error) throw error;
-  for (const r of (data as Row[])) {
-    const arr = map.get(r.activity_id) || [];
-    arr.push(asRow(r));
-    map.set(r.activity_id, arr);
+  const res = await fetch(
+    `/api/activity-attachments?activityIds=${encodeURIComponent(activityIds.join(','))}`,
+    { cache: 'no-store' },
+  );
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: Row[] };
+  for (const r of payload.items ?? []) {
+    const a = asRow(r);
+    const arr = map.get(a.activityId) || [];
+    arr.push(a);
+    map.set(a.activityId, arr);
   }
   return map;
 }
 
-/**
- * Upload a file to Storage and insert the metadata row. Returns the
- * new ActivityAttachment on success. Caller is expected to ensure
- * the Activity row already exists in the DB (otherwise the FK
- * constraint rejects the insert).
- */
 export async function uploadActivityAttachment(
   file: File,
   activityId: string,
-  opts: { uploadedBy?: string } = {},
+  _opts: { uploadedBy?: string } = {},
 ): Promise<ActivityAttachment> {
-  const client = sb();
-  const safeName = file.name.replace(/[^a-zA-Z0-9.\-_]/g, '_');
-  // activityId/timestamp-filename keeps multiple uploads of the same
-  // filename from colliding and makes storage-level cleanup obvious.
-  const path = `${activityId}/${Date.now()}-${safeName}`;
-  const up = await client.storage.from(BUCKET).upload(path, file, {
-    contentType: file.type || 'application/octet-stream',
-    cacheControl: '3600',
-    upsert: false,
-  });
-  if (up.error) throw up.error;
-  const { data: pub } = client.storage.from(BUCKET).getPublicUrl(path);
-
-  const payload = {
-    activity_id: activityId,
-    filename: file.name,
-    url: pub.publicUrl,
-    size_bytes: file.size,
-    content_type: file.type || null,
-    storage_path: path,
-    uploaded_by: opts.uploadedBy || null,
-  };
-  const { data, error } = await client
-    .from('activity_attachments')
-    .insert(payload)
-    .select('*')
-    .single();
-  if (error) {
-    // Row insert failed — best-effort rollback of the Storage object
-    // so we don't leave orphans.
-    try { await client.storage.from(BUCKET).remove([path]); } catch { /* ignore */ }
-    throw error;
-  }
-  return asRow(data as Row);
+  const form = new FormData();
+  form.append('activityId', activityId);
+  form.append('file', file, file.name);
+  // uploadedBy is now stamped server-side from the NextAuth session —
+  // the optional input is kept for signature compatibility but ignored.
+  const res = await fetch('/api/activity-attachments', { method: 'POST', body: form });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { item?: Row };
+  if (!payload.item) throw new Error('empty response from /api/activity-attachments');
+  return asRow(payload.item);
 }
 
-/**
- * Delete the DB row AND the Storage object. Storage removal is
- * best-effort — a row delete should still "work" from the user's
- * perspective even if the bucket is briefly unreachable.
- */
 export async function deleteActivityAttachment(a: ActivityAttachment): Promise<void> {
-  const client = sb();
-  const { error } = await client.from('activity_attachments').delete().eq('id', a.id);
-  if (error) throw error;
-  if (a.storagePath) {
-    try { await client.storage.from(BUCKET).remove([a.storagePath]); } catch { /* ignore */ }
-  }
+  const res = await fetch(`/api/activity-attachments/${encodeURIComponent(a.id)}`, {
+    method: 'DELETE',
+  });
+  if (!res.ok) throw await asError(res);
 }

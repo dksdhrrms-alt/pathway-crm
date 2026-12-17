@@ -1,23 +1,12 @@
 /**
- * Product catalog — CRUD wrapper for the product_library_products +
- * product_library_files tables (data-migration/25-product-catalog.sql).
- *
- * Consumers
- *  - Sidebar renders the top-level product list (read-only).
- *  - `/products/[slug]` renders the full catalog page for one product.
- *  - Admin → Product Library edits everything.
- *
- * Kept in its own file (not lib/db.ts) to avoid touching the huge
- * db.ts hot spot, mirroring lib/inventory.ts and lib/productLinks.ts.
+ * Product catalog — browser-side wrapper over /api/db/product_library_*
+ * and /api/storage/{upload,remove}. Pattern-C refactor (2026-12-17):
+ * previously this ran directly against Supabase + Storage from the
+ * browser via the anon key. All DB and Storage access now goes through
+ * authenticated server routes using the service role key. Public export
+ * shape is unchanged so /admin-marketing and /products/[slug] work
+ * without edits.
  */
-
-import { createClient } from '@supabase/supabase-js';
-
-function sb() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
 
 // ── Types ─────────────────────────────────────────────────────────
 
@@ -28,7 +17,6 @@ export type FileCategory =
   | 'technical_bulletin'
   | 'document';
 
-/** Order + display labels for the Sales Tools sections. */
 export const FILE_CATEGORY_META: { key: FileCategory; label: string; emoji: string }[] = [
   { key: 'presentation',       label: 'Sales presentations', emoji: '🎬' },
   { key: 'flyer',              label: 'Flyers',              emoji: '📄' },
@@ -39,22 +27,18 @@ export const FILE_CATEGORY_META: { key: FileCategory; label: string; emoji: stri
 
 export interface ProductInfoRow {
   label: string;
-  values: string[]; // aligned to `columns` length
+  values: string[];
 }
 export interface ProductInfo {
-  columns: string[]; // e.g. ['Imperial', 'Metric'] or ['Metric']
+  columns: string[];
   rows: ProductInfoRow[];
 }
 
 export type ApprovalStatus = 'draft' | 'pending' | 'approved' | 'rejected';
 
-/** Hierarchical folders in the product catalog (data-migration/34).
- *  Folders are NOT part of the approval workflow — creating or moving
- *  a folder is immediate. Only uploaded files go pending → approved. */
 export interface Folder {
   id: string;
   name: string;
-  /** Null = root-level folder. Non-null = nested inside another folder. */
   parentId: string | null;
   displayOrder: number;
 }
@@ -65,12 +49,8 @@ export interface ProductFile {
   category: FileCategory;
   label: string;
   url: string;
-  /** Optional preview image shown above the filename on the catalog page. */
   thumbnailUrl: string | null;
   displayOrder: number;
-  // Approval workflow (data-migration/33) — files are the ONLY entity
-  // in the catalog that goes through approval. Products / folders show
-  // up immediately.
   status: ApprovalStatus;
   createdBy: string | null;
   submittedAt: string | null;
@@ -83,19 +63,17 @@ export interface Product {
   id: string;
   slug: string;
   name: string;
-  /** @deprecated Use folderId instead. Kept for backward-compat only. */
   species: string | null;
-  /** Null = at the root of the catalog. Non-null = inside a Folder. */
   folderId: string | null;
   tagline: string | null;
   description: string | null;
   productInfo: ProductInfo;
   displayOrder: number;
   active: boolean;
-  files: ProductFile[];      // populated by getProduct()/listProductsWithFiles()
+  files: ProductFile[];
 }
 
-// ── Row shapes (snake_case from Supabase) ────────────────────────
+// ── Row shapes ────────────────────────────────────────────────────
 
 type ProductRow = {
   id: string; slug: string; name: string;
@@ -121,6 +99,7 @@ type FolderRow = {
   parent_id: string | null;
   display_order: number;
 };
+type ApproverRow = { folder_id: string; user_id: string };
 
 function asProductInfo(raw: unknown): ProductInfo {
   const def: ProductInfo = { columns: [], rows: [] };
@@ -153,12 +132,7 @@ function asProduct(r: ProductRow, files: ProductFile[] = []): Product {
 }
 
 function asFolder(r: FolderRow): Folder {
-  return {
-    id: r.id,
-    name: r.name,
-    parentId: r.parent_id,
-    displayOrder: r.display_order,
-  };
+  return { id: r.id, name: r.name, parentId: r.parent_id, displayOrder: r.display_order };
 }
 
 function asFile(r: FileRow): ProductFile {
@@ -176,163 +150,198 @@ function asFile(r: FileRow): ProductFile {
   };
 }
 
-// ── Reads ────────────────────────────────────────────────────────
+// ── /api/db proxy helpers ─────────────────────────────────────────
 
-/** Sidebar / product list — no files loaded, keeps payload light.
- *  Products are visible as soon as they exist; approval is on files
- *  only (data-migration/33). */
-export async function listProducts(): Promise<Product[]> {
-  const { data, error } = await sb()
-    .from('product_library_products')
-    .select('*')
-    .order('display_order').order('name');
-  if (error) throw error;
-  return (data as ProductRow[]).map((r) => asProduct(r));
+interface Filter { col: string; op: string; val: unknown }
+interface Order { col: string; ascending?: boolean }
+
+async function apiError(res: Response): Promise<Error> {
+  const p = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(p?.error || `request failed (${res.status})`);
 }
 
-/** Admin panel + individual catalog pages — everything joined. */
+async function dbCall<T = unknown>(table: string, body: unknown): Promise<T> {
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiError(res);
+  return res.json();
+}
+
+async function dbSelect<T>(
+  table: string,
+  opts: { columns?: string; filters?: Filter[]; order?: Order[]; range?: [number, number] } = {},
+): Promise<T[]> {
+  const r = await dbCall<{ items?: T[] }>(table, { action: 'select', ...opts });
+  return r.items ?? [];
+}
+
+async function dbInsert<T>(table: string, row: Record<string, unknown> | Record<string, unknown>[], opts: { single?: boolean; returning?: boolean } = {}): Promise<T> {
+  const body: Record<string, unknown> = { action: 'insert', returning: opts.returning !== false, single: !!opts.single };
+  if (Array.isArray(row)) body.rows = row; else body.row = row;
+  const r = await dbCall<{ item?: T }>(table, body);
+  return r.item as T;
+}
+
+async function dbUpsert<T>(table: string, row: Record<string, unknown>, opts: { onConflict?: string; single?: boolean; returning?: boolean } = {}): Promise<T> {
+  const body: Record<string, unknown> = {
+    action: 'upsert', row, returning: opts.returning !== false, single: !!opts.single,
+  };
+  if (opts.onConflict) body.onConflict = opts.onConflict;
+  const r = await dbCall<{ item?: T }>(table, body);
+  return r.item as T;
+}
+
+async function dbUpdate(table: string, patch: Record<string, unknown>, filters: Filter[]): Promise<void> {
+  await dbCall(table, { action: 'update', patch, filters, returning: false });
+}
+
+async function dbDelete(table: string, filters: Filter[]): Promise<void> {
+  await dbCall(table, { action: 'delete', filters });
+}
+
+// ── /api/storage helpers ──────────────────────────────────────────
+
+async function storageUpload(bucket: string, path: string, file: File): Promise<{ url: string; path: string }> {
+  const form = new FormData();
+  form.append('bucket', bucket);
+  form.append('path', path);
+  form.append('file', file, file.name);
+  const res = await fetch('/api/storage/upload', { method: 'POST', body: form });
+  if (!res.ok) throw await apiError(res);
+  return res.json();
+}
+
+async function storageRemove(bucket: string, paths: string[]): Promise<void> {
+  if (paths.length === 0) return;
+  const res = await fetch('/api/storage/remove', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ bucket, paths }),
+  });
+  if (!res.ok) throw await apiError(res);
+}
+
+// ── Reads ─────────────────────────────────────────────────────────
+
+export async function listProducts(): Promise<Product[]> {
+  const rows = await dbSelect<ProductRow>('product_library_products', {
+    order: [{ col: 'display_order' }, { col: 'name' }],
+  });
+  return rows.map((r) => asProduct(r));
+}
+
 export async function listProductsWithFiles(): Promise<Product[]> {
-  const [p, f] = await Promise.all([
-    sb().from('product_library_products').select('*')
-      .order('display_order').order('name'),
-    sb().from('product_library_files').select('*').order('display_order').order('label'),
+  const [products, files] = await Promise.all([
+    dbSelect<ProductRow>('product_library_products', {
+      order: [{ col: 'display_order' }, { col: 'name' }],
+    }),
+    dbSelect<FileRow>('product_library_files', {
+      order: [{ col: 'display_order' }, { col: 'label' }],
+    }),
   ]);
-  if (p.error) throw p.error;
-  if (f.error) throw f.error;
   const byProduct = new Map<string, ProductFile[]>();
-  for (const row of f.data as FileRow[]) {
+  for (const row of files) {
     const arr = byProduct.get(row.product_id) || [];
     arr.push(asFile(row));
     byProduct.set(row.product_id, arr);
   }
-  return (p.data as ProductRow[]).map((r) => asProduct(r, byProduct.get(r.id) || []));
+  return products.map((r) => asProduct(r, byProduct.get(r.id) || []));
 }
 
-/** Public catalog page — product + only its *approved* files. The
- *  product itself is always returned (no product-level approval). */
 export async function getProductBySlug(slug: string): Promise<Product | null> {
-  const { data, error } = await sb()
-    .from('product_library_products').select('*')
-    .eq('slug', slug).maybeSingle();
-  if (error) throw error;
-  if (!data) return null;
-  const { data: files } = await sb()
-    .from('product_library_files').select('*')
-    .eq('product_id', (data as ProductRow).id)
-    .eq('status', 'approved')
-    .order('display_order').order('label');
-  return asProduct(data as ProductRow, ((files || []) as FileRow[]).map(asFile));
+  const [row] = await dbSelect<ProductRow>('product_library_products', {
+    filters: [{ col: 'slug', op: 'eq', val: slug }],
+  });
+  if (!row) return null;
+  const files = await dbSelect<FileRow>('product_library_files', {
+    filters: [
+      { col: 'product_id', op: 'eq', val: row.id },
+      { col: 'status', op: 'eq', val: 'approved' },
+    ],
+    order: [{ col: 'display_order' }, { col: 'label' }],
+  });
+  return asProduct(row, files.map(asFile));
 }
 
-// ── Folders ─────────────────────────────────────────────────────
-// Lightweight CRUD for the hierarchical folder tree in the
-// product catalog. No approval workflow — folder changes are
-// immediate (users can rename / move / create freely).
+// ── Folders ───────────────────────────────────────────────────────
 
 export async function listFolders(): Promise<Folder[]> {
-  const { data, error } = await sb()
-    .from('product_library_folders')
-    .select('*')
-    .order('display_order').order('name');
-  if (error) throw error;
-  return (data as FolderRow[]).map(asFolder);
+  const rows = await dbSelect<FolderRow>('product_library_folders', {
+    order: [{ col: 'display_order' }, { col: 'name' }],
+  });
+  return rows.map(asFolder);
 }
 
 export async function createFolder(
   name: string, parentId: string | null, displayOrder = 0,
 ): Promise<Folder> {
-  const payload: Record<string, unknown> = {
+  const row = await dbInsert<FolderRow>('product_library_folders', {
     name: name.trim(),
     parent_id: parentId,
     display_order: displayOrder,
-  };
-  const { data, error } = await sb()
-    .from('product_library_folders').insert(payload).select('*').single();
-  if (error) throw error;
-  return asFolder(data as FolderRow);
+  }, { single: true });
+  return asFolder(row);
 }
 
 export async function renameFolder(id: string, name: string): Promise<void> {
-  const { error } = await sb()
-    .from('product_library_folders')
-    .update({ name: name.trim(), updated_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  await dbUpdate('product_library_folders',
+    { name: name.trim(), updated_at: new Date().toISOString() },
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function moveFolder(
   id: string, newParentId: string | null, displayOrder?: number,
 ): Promise<void> {
-  // Guard against moving a folder into itself or one of its descendants —
-  // the caller should also check, but defense-in-depth never hurts.
   if (newParentId === id) throw new Error('A folder cannot be its own parent.');
-  const payload: Record<string, unknown> = {
+  const patch: Record<string, unknown> = {
     parent_id: newParentId,
     updated_at: new Date().toISOString(),
   };
-  if (typeof displayOrder === 'number') payload.display_order = displayOrder;
-  const { error } = await sb()
-    .from('product_library_folders').update(payload).eq('id', id);
-  if (error) throw error;
+  if (typeof displayOrder === 'number') patch.display_order = displayOrder;
+  await dbUpdate('product_library_folders', patch, [{ col: 'id', op: 'eq', val: id }]);
 }
 
-/** Reorder folders amongst their siblings. Pass the full ordered id
- *  array for one parent (or root) — we write display_order = index. */
 export async function reorderFolders(ids: string[]): Promise<void> {
   const now = new Date().toISOString();
   await Promise.all(ids.map((id, i) =>
-    sb().from('product_library_folders')
-      .update({ display_order: i, updated_at: now })
-      .eq('id', id)
+    dbUpdate('product_library_folders',
+      { display_order: i, updated_at: now },
+      [{ col: 'id', op: 'eq', val: id }],
+    ),
   ));
 }
 
 export async function deleteFolder(id: string): Promise<void> {
-  // ON DELETE SET NULL on both children folders and products handles
-  // orphans — they resurface at the root rather than disappearing.
-  const { error } = await sb()
-    .from('product_library_folders').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('product_library_folders', [{ col: 'id', op: 'eq', val: id }]);
 }
 
-// ── Folder approvers (per-species Marketing Approvers) ─────────
-// data-migration/35. A row (folder_id, user_id) means that user can
-// approve files anywhere inside that folder or any of its descendants.
-// The global `marketing_approver` permission continues to grant
-// cross-folder authority — this table is additive on top.
+// ── Folder approvers ──────────────────────────────────────────────
 
 export interface FolderApprover { folderId: string; userId: string }
 
-type ApproverRow = { folder_id: string; user_id: string };
-
 export async function listFolderApprovers(): Promise<FolderApprover[]> {
-  const { data, error } = await sb()
-    .from('product_library_folder_approvers')
-    .select('folder_id, user_id');
-  if (error) throw error;
-  return (data as ApproverRow[]).map((r) => ({ folderId: r.folder_id, userId: r.user_id }));
+  const rows = await dbSelect<ApproverRow>('product_library_folder_approvers', {
+    columns: 'folder_id, user_id',
+  });
+  return rows.map((r) => ({ folderId: r.folder_id, userId: r.user_id }));
 }
 
-/** Replace the approver list for one folder in a single call.
- *  Deletes rows that aren't in `userIds` and inserts the new ones. */
 export async function setFolderApprovers(
   folderId: string, userIds: string[],
 ): Promise<void> {
-  const client = sb();
   const unique = Array.from(new Set(userIds.map((s) => s.trim()).filter(Boolean)));
-  // Wipe-and-rewrite — tiny list, race-free for the small admin UI.
-  const del = await client
-    .from('product_library_folder_approvers')
-    .delete().eq('folder_id', folderId);
-  if (del.error) throw del.error;
+  await dbDelete('product_library_folder_approvers',
+    [{ col: 'folder_id', op: 'eq', val: folderId }],
+  );
   if (unique.length === 0) return;
   const rows = unique.map((user_id) => ({ folder_id: folderId, user_id }));
-  const ins = await client.from('product_library_folder_approvers').insert(rows);
-  if (ins.error) throw ins.error;
+  await dbInsert('product_library_folder_approvers', rows, { returning: false });
 }
 
-/** Climb a folder's parent chain, returning every ancestor id
- *  (including the folder itself) up to the root. */
 export function ancestorFolderIds(folders: Folder[], folderId: string | null): string[] {
   if (!folderId) return [];
   const byId = new Map(folders.map((f) => [f.id, f] as const));
@@ -347,9 +356,6 @@ export function ancestorFolderIds(folders: Folder[], folderId: string | null): s
   return result;
 }
 
-/** True when `userId` can approve a file sitting in `folderId`:
- *  i.e. they're listed as approver on that folder or any ancestor.
- *  (Callers combine this with the global `marketing_approver` check.) */
 export function userApprovesFolder(
   folders: Folder[], approvers: FolderApprover[],
   userId: string, folderId: string | null,
@@ -359,27 +365,22 @@ export function userApprovesFolder(
   return approvers.some((a) => a.userId === userId && chain.has(a.folderId));
 }
 
-/** Move a product into a different folder (or to the root with null). */
 export async function moveProductToFolder(
   id: string, folderId: string | null, displayOrder?: number,
 ): Promise<void> {
-  const payload: Record<string, unknown> = {
+  const patch: Record<string, unknown> = {
     folder_id: folderId,
     updated_at: new Date().toISOString(),
   };
-  if (typeof displayOrder === 'number') payload.display_order = displayOrder;
-  const { error } = await sb()
-    .from('product_library_products').update(payload).eq('id', id);
-  if (error) throw error;
+  if (typeof displayOrder === 'number') patch.display_order = displayOrder;
+  await dbUpdate('product_library_products', patch, [{ col: 'id', op: 'eq', val: id }]);
 }
 
-// ── Writes ───────────────────────────────────────────────────────
+// ── Product writes ────────────────────────────────────────────────
 
 export async function upsertProduct(
   input: Partial<Product> & { slug: string; name: string },
 ): Promise<Product> {
-  // Postgres uuid columns reject '' — mirror the inventory pattern
-  // and only include `id` when we actually have one.
   const payload: Record<string, unknown> = {
     slug: input.slug.trim(),
     name: input.name.trim(),
@@ -393,85 +394,63 @@ export async function upsertProduct(
     updated_at: new Date().toISOString(),
   };
   if (input.id) payload.id = input.id;
-  const { data, error } = await sb()
-    .from('product_library_products').upsert(payload).select('*').single();
-  if (error) throw error;
-  return asProduct(data as ProductRow);
+  const row = await dbUpsert<ProductRow>('product_library_products', payload, { single: true });
+  return asProduct(row);
 }
 
 export async function deleteProduct(id: string): Promise<void> {
-  const { error } = await sb().from('product_library_products').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('product_library_products', [{ col: 'id', op: 'eq', val: id }]);
 }
 
-/**
- * Duplicate a product into another folder (or the root). The clone
- * is a full, independent copy: metadata, product-info table, and all
- * file rows. Storage objects are shared by URL — the clone's file
- * rows point at the same bucket paths as the original — so a 50 MB
- * PDF isn't re-uploaded for every species it belongs to. Replacing a
- * file on the clone uploads a new object and only the clone's row
- * repoints; the original keeps serving the old URL.
- *
- *   · slug collisions resolved by appending "-2", "-3", … until free.
- *   · displayOrder sent to the end of the target folder.
- *   · file statuses copied verbatim (approved stays approved; pending
- *     stays pending). The approver gating still works because approval
- *     authority is per-folder — a pending file inherited into a new
- *     species may need re-approval by that species's approver.
- */
 export async function cloneProduct(
   sourceId: string, targetFolderId: string | null,
 ): Promise<Product> {
-  const client = sb();
-
-  // 1. Load source + its files in parallel.
-  const [srcRes, filesRes] = await Promise.all([
-    client.from('product_library_products').select('*').eq('id', sourceId).maybeSingle(),
-    client.from('product_library_files').select('*').eq('product_id', sourceId),
+  const [srcRows, files] = await Promise.all([
+    dbSelect<ProductRow>('product_library_products', {
+      filters: [{ col: 'id', op: 'eq', val: sourceId }],
+    }),
+    dbSelect<FileRow>('product_library_files', {
+      filters: [{ col: 'product_id', op: 'eq', val: sourceId }],
+    }),
   ]);
-  if (srcRes.error) throw srcRes.error;
-  if (filesRes.error) throw filesRes.error;
-  const src = srcRes.data as ProductRow | null;
+  const src = srcRows[0];
   if (!src) throw new Error('Source product not found.');
 
-  // 2. Resolve a unique slug — slug has a UNIQUE constraint so a
-  //    naive copy would 23505. Try "-2", "-3", … up to a sane cap.
   const base = src.slug;
   let slug = base;
   for (let i = 2; i < 100; i++) {
-    const { data: hit } = await client
-      .from('product_library_products').select('id').eq('slug', slug).maybeSingle();
-    if (!hit) break;
+    const hit = await dbSelect<{ id: string }>('product_library_products', {
+      columns: 'id',
+      filters: [{ col: 'slug', op: 'eq', val: slug }],
+    });
+    if (hit.length === 0) break;
     slug = `${base}-${i}`;
   }
 
-  // 3. Place the clone at the end of the target folder.
-  const { data: siblings } = await client
-    .from('product_library_products').select('display_order').eq('folder_id', targetFolderId);
-  const nextOrder = Array.isArray(siblings) && siblings.length
-    ? Math.max(...siblings.map((s: { display_order: number }) => s.display_order ?? 0)) + 10
+  const siblings = await dbSelect<{ display_order: number }>(
+    'product_library_products',
+    {
+      columns: 'display_order',
+      filters: [{ col: 'folder_id', op: targetFolderId == null ? 'is' : 'eq', val: targetFolderId }],
+    },
+  );
+  const nextOrder = siblings.length
+    ? Math.max(...siblings.map((s) => s.display_order ?? 0)) + 10
     : 0;
 
-  const { data: inserted, error: insErr } = await client
-    .from('product_library_products').insert({
-      slug,
-      name: src.name,
-      species: src.species,          // kept for backward-compat only
-      folder_id: targetFolderId,
-      tagline: src.tagline,
-      description: src.description,
-      product_info: src.product_info,
-      display_order: nextOrder,
-      active: src.active,
-    }).select('*').single();
-  if (insErr) throw insErr;
-  const clone = asProduct(inserted as ProductRow);
+  const inserted = await dbInsert<ProductRow>('product_library_products', {
+    slug,
+    name: src.name,
+    species: src.species,
+    folder_id: targetFolderId,
+    tagline: src.tagline,
+    description: src.description,
+    product_info: src.product_info,
+    display_order: nextOrder,
+    active: src.active,
+  }, { single: true });
+  const clone = asProduct(inserted);
 
-  // 4. Duplicate every file row with the clone as the new parent.
-  //    Storage objects are shared via url / thumbnail_url — no
-  //    re-upload. Status copied verbatim.
-  const files = (filesRes.data || []) as FileRow[];
   if (files.length > 0) {
     const rows = files.map((f) => ({
       product_id: clone.id,
@@ -482,8 +461,7 @@ export async function cloneProduct(
       display_order: f.display_order,
       status: f.status ?? 'approved',
     }));
-    const { error: fErr } = await client.from('product_library_files').insert(rows);
-    if (fErr) throw fErr;
+    await dbInsert('product_library_files', rows, { returning: false });
   }
 
   return clone;
@@ -502,164 +480,99 @@ export async function upsertFile(
     updated_at: new Date().toISOString(),
   };
   if (input.id) payload.id = input.id;
-  const { data, error } = await sb()
-    .from('product_library_files').upsert(payload).select('*').single();
-  if (error) throw error;
-  return asFile(data as FileRow);
+  const row = await dbUpsert<FileRow>('product_library_files', payload, { single: true });
+  return asFile(row);
 }
 
 export async function deleteFile(id: string): Promise<void> {
-  const { error } = await sb().from('product_library_files').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('product_library_files', [{ col: 'id', op: 'eq', val: id }]);
 }
 
-/** Turn a display name into a URL-safe slug. */
 export function toSlug(name: string): string {
   return name.trim().toLowerCase()
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
 }
 
-// ── Thumbnail uploads ───────────────────────────────────────────
-// Storage bucket is created in data-migration/27-product-thumbnails-storage.sql.
-// We upload as `<productId>/<timestamp>-<sanitized-name>` so multiple
-// versions of the same file don't clobber each other and it's clear
-// which product a file belongs to when browsing the bucket.
+// ── Storage ───────────────────────────────────────────────────────
+
 const THUMBNAIL_BUCKET = 'product-thumbnails';
-// Bucket for the actual sales-tools files (PDF, PPTX, XLSX). Hybrid
-// with external URLs — admins pick either; both land in the same
-// `product_library_files.url` column.
 const FILES_BUCKET = 'product-files';
 
-export async function uploadThumbnail(
-  file: File,
-  productId: string,
-): Promise<string> {
-  const client = sb();
+export async function uploadThumbnail(file: File, productId: string): Promise<string> {
   const safeName = file.name.replace(/[^a-zA-Z0-9.\-_]/g, '_');
   const path = `${productId}/${Date.now()}-${safeName}`;
-  const { error } = await client.storage.from(THUMBNAIL_BUCKET).upload(path, file, {
-    contentType: file.type || 'application/octet-stream',
-    cacheControl: '3600',
-    upsert: false,
-  });
-  if (error) throw error;
-  const { data } = client.storage.from(THUMBNAIL_BUCKET).getPublicUrl(path);
-  return data.publicUrl;
+  const { url } = await storageUpload(THUMBNAIL_BUCKET, path, file);
+  return url;
 }
 
-/** Delete a thumbnail from Storage by its public URL. Best-effort —
- *  swallows errors because a stale row shouldn't block DB edits. */
 export async function deleteThumbnailByUrl(url: string): Promise<void> {
   if (!url) return;
   const marker = `/${THUMBNAIL_BUCKET}/`;
   const idx = url.indexOf(marker);
-  if (idx < 0) return; // not one of ours
+  if (idx < 0) return;
   const path = url.slice(idx + marker.length);
-  try {
-    await sb().storage.from(THUMBNAIL_BUCKET).remove([path]);
-  } catch { /* ignore */ }
+  try { await storageRemove(THUMBNAIL_BUCKET, [path]); } catch { /* ignore */ }
 }
 
-// ── Product file uploads ────────────────────────────────────────
-// Direct upload path (vs the external URL path). Reps click the
-// filename and the browser downloads immediately — no Library login
-// needed. Admins pick either path per file; both end up in the same
-// `product_library_files.url` column.
 export async function uploadProductFile(
-  file: File,
-  productId: string,
+  file: File, productId: string,
 ): Promise<{ url: string; filename: string; sizeBytes: number }> {
-  const client = sb();
   const safeName = file.name.replace(/[^a-zA-Z0-9.\-_]/g, '_');
   const path = `${productId}/${Date.now()}-${safeName}`;
-  const { error } = await client.storage.from(FILES_BUCKET).upload(path, file, {
-    contentType: file.type || 'application/octet-stream',
-    cacheControl: '3600',
-    upsert: false,
-  });
-  if (error) throw error;
-  const { data } = client.storage.from(FILES_BUCKET).getPublicUrl(path);
-  return { url: data.publicUrl, filename: file.name, sizeBytes: file.size };
+  const { url } = await storageUpload(FILES_BUCKET, path, file);
+  return { url, filename: file.name, sizeBytes: file.size };
 }
 
-/** Returns true when the url points at the product-files bucket —
- *  used by the catalog page to add a `download` attribute so the
- *  browser forces a download instead of in-tab preview. External
- *  URLs don't get the attribute (cross-origin would ignore it). */
 export function isUploadedProductFile(url: string): boolean {
   return !!url && url.includes(`/${FILES_BUCKET}/`);
 }
 
-// ── Approval workflow (files only) ──────────────────────────────
-// Only uploaded files go through approval. Products and folders are
-// visible immediately. A non-approver's new/edited file lands as
-// status='pending' and only renders in the public catalog page
-// after a Marketing Approver flips it to 'approved'. See
-// data-migration/33-marketing-approval-workflow.sql.
+// ── Approval workflow ─────────────────────────────────────────────
 
-export async function submitFileForApproval(
-  id: string, userId: string,
-): Promise<void> {
-  const { error } = await sb()
-    .from('product_library_files')
-    .update({
-      status: 'pending',
-      submitted_at: new Date().toISOString(),
-      created_by: userId,
-    })
-    .eq('id', id);
-  if (error) throw error;
+export async function submitFileForApproval(id: string, userId: string): Promise<void> {
+  await dbUpdate('product_library_files', {
+    status: 'pending',
+    submitted_at: new Date().toISOString(),
+    created_by: userId,
+  }, [{ col: 'id', op: 'eq', val: id }]);
 }
 
 export async function approveFile(id: string, approverId: string): Promise<void> {
-  const { error } = await sb()
-    .from('product_library_files')
-    .update({
-      status: 'approved',
-      approved_by: approverId,
-      approved_at: new Date().toISOString(),
-      rejection_reason: null,
-    })
-    .eq('id', id);
-  if (error) throw error;
+  await dbUpdate('product_library_files', {
+    status: 'approved',
+    approved_by: approverId,
+    approved_at: new Date().toISOString(),
+    rejection_reason: null,
+  }, [{ col: 'id', op: 'eq', val: id }]);
 }
 
 export async function rejectFile(
   id: string, approverId: string, reason: string,
 ): Promise<void> {
-  const { error } = await sb()
-    .from('product_library_files')
-    .update({
-      status: 'rejected',
-      approved_by: approverId,
-      approved_at: new Date().toISOString(),
-      rejection_reason: reason || null,
-    })
-    .eq('id', id);
-  if (error) throw error;
+  await dbUpdate('product_library_files', {
+    status: 'rejected',
+    approved_by: approverId,
+    approved_at: new Date().toISOString(),
+    rejection_reason: reason || null,
+  }, [{ col: 'id', op: 'eq', val: id }]);
 }
 
-/** Reorder products within a folder (drag-drop in Admin-Marketing).
- *  Takes the full sorted array of product ids for that folder and
- *  writes display_order = index on each. */
 export async function reorderProducts(ids: string[]): Promise<void> {
   const now = new Date().toISOString();
   await Promise.all(ids.map((id, i) =>
-    sb().from('product_library_products')
-      .update({ display_order: i, updated_at: now })
-      .eq('id', id)
+    dbUpdate('product_library_products',
+      { display_order: i, updated_at: now },
+      [{ col: 'id', op: 'eq', val: id }],
+    ),
   ));
 }
 
-/** Delete a product file from Storage by its public URL. Best-effort. */
 export async function deleteProductFileByUrl(url: string): Promise<void> {
   if (!url) return;
   const marker = `/${FILES_BUCKET}/`;
   const idx = url.indexOf(marker);
   if (idx < 0) return;
   const path = url.slice(idx + marker.length);
-  try {
-    await sb().storage.from(FILES_BUCKET).remove([path]);
-  } catch { /* ignore */ }
+  try { await storageRemove(FILES_BUCKET, [path]); } catch { /* ignore */ }
 }

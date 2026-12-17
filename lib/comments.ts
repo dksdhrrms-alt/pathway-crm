@@ -1,4 +1,7 @@
-import { supabase, supabaseEnabled } from './supabase';
+/**
+ * Comments — browser-side wrapper over /api/db/comments.
+ * Pattern-C refactor (2026-12-17). Public exports unchanged.
+ */
 
 export interface Comment {
   id: string;
@@ -10,37 +13,55 @@ export interface Comment {
   createdAt: string;
 }
 
+type Row = {
+  id: string; entity_type: string; entity_id: string;
+  body: string; author_id: string | null; author_name: string | null;
+  created_at: string;
+};
+
+function asComment(r: Row): Comment {
+  return {
+    id: r.id,
+    parentType: r.entity_type as Comment['parentType'],
+    parentId: r.entity_id,
+    body: r.body,
+    authorId: r.author_id || '',
+    authorName: r.author_name || 'Unknown',
+    createdAt: r.created_at,
+  };
+}
+
+async function proxy<T = unknown>(body: unknown): Promise<T> {
+  const res = await fetch('/api/db/comments', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) {
+    const e = (await res.json().catch(() => null)) as { error?: string } | null;
+    throw new Error(e?.error || `comments proxy failed (${res.status})`);
+  }
+  return res.json();
+}
+
 export async function getComments(parentType: string, parentId: string): Promise<Comment[]> {
-  if (!supabaseEnabled) return [];
   try {
-    const { data, error } = await supabase
-      .from('comments')
-      .select('*')
-      .eq('entity_type', parentType)
-      .eq('entity_id', parentId)
-      .order('created_at', { ascending: true });
-    if (error) { console.error('[COMMENTS] fetch error:', error.message, error.code, error.details); return []; }
-    return (data || []).map((r) => ({
-      id: r.id,
-      parentType: r.entity_type,
-      parentId: r.entity_id,
-      body: r.body,
-      authorId: r.author_id || '',
-      authorName: r.author_name || 'Unknown',
-      createdAt: r.created_at,
-    }));
+    const { items } = await proxy<{ items: Row[] }>({
+      action: 'select',
+      filters: [
+        { col: 'entity_type', op: 'eq', val: parentType },
+        { col: 'entity_id', op: 'eq', val: parentId },
+      ],
+      order: [{ col: 'created_at', ascending: true }],
+    });
+    return (items ?? []).map(asComment);
   } catch (err) {
-    console.error('[COMMENTS] fetch exception:', err);
+    console.error('[COMMENTS] fetch error:', err);
     return [];
   }
 }
 
 export async function addComment(comment: Omit<Comment, 'createdAt'>): Promise<Comment | null> {
-  if (!supabaseEnabled) {
-    console.warn('[COMMENTS] Supabase not enabled, saving locally');
-    return { ...comment, createdAt: new Date().toISOString() };
-  }
-
   const row = {
     id: comment.id,
     entity_type: comment.parentType,
@@ -49,69 +70,35 @@ export async function addComment(comment: Omit<Comment, 'createdAt'>): Promise<C
     author_id: comment.authorId || 'anonymous',
     author_name: comment.authorName || 'Unknown',
   };
-
-  console.log('[COMMENTS] inserting:', row);
-
   try {
-    const { data, error } = await supabase
-      .from('comments')
-      .insert(row)
-      .select()
-      .single();
-
-    if (error) {
-      console.error('[COMMENTS] insert error:', error.message, error.code, error.details, error.hint);
-      // Return local version so UI still shows the comment
-      return { ...comment, createdAt: new Date().toISOString() };
-    }
-
-    console.log('[COMMENTS] insert success:', data.id);
-    return {
-      id: data.id,
-      parentType: data.entity_type,
-      parentId: data.entity_id,
-      body: data.body,
-      authorId: data.author_id || '',
-      authorName: data.author_name || 'Unknown',
-      createdAt: data.created_at,
-    };
+    const { item } = await proxy<{ item: Row }>({
+      action: 'insert', row, single: true,
+    });
+    if (!item) return { ...comment, createdAt: new Date().toISOString() };
+    return asComment(item);
   } catch (err) {
     console.error('[COMMENTS] insert exception:', err);
     return { ...comment, createdAt: new Date().toISOString() };
   }
 }
 
-/**
- * Bulk-fetch comment counts for many parent rows at once.
- *
- * Used by list views (Archive table, Account inline activity feed) to
- * show a "comments: N" badge per row without making one round-trip per
- * activity. The comments table is small (~few thousand rows max for the
- * foreseeable future), so we just pull entity_id for the matching rows
- * and tally client-side — no RPC needed.
- *
- * Returns parentId -> count. IDs with zero comments are absent from the
- * map (use `map[id] ?? 0`).
- */
 export async function getCommentCounts(
   parentType: 'activity' | 'task' | 'opportunity',
   parentIds: string[],
 ): Promise<Record<string, number>> {
-  if (!supabaseEnabled || parentIds.length === 0) return {};
+  if (parentIds.length === 0) return {};
   try {
-    const { data, error } = await supabase
-      .from('comments')
-      .select('entity_id')
-      .eq('entity_type', parentType)
-      .in('entity_id', parentIds);
-    if (error) {
-      console.error('[COMMENTS] count fetch error:', error.message);
-      return {};
-    }
+    const { items } = await proxy<{ items: { entity_id: string }[] }>({
+      action: 'select',
+      columns: 'entity_id',
+      filters: [
+        { col: 'entity_type', op: 'eq', val: parentType },
+        { col: 'entity_id', op: 'in', val: parentIds },
+      ],
+    });
     const counts: Record<string, number> = {};
-    for (const row of data || []) {
-      const id = (row as { entity_id: string }).entity_id;
-      counts[id] = (counts[id] || 0) + 1;
+    for (const row of items ?? []) {
+      counts[row.entity_id] = (counts[row.entity_id] || 0) + 1;
     }
     return counts;
   } catch (err) {
@@ -121,10 +108,11 @@ export async function getCommentCounts(
 }
 
 export async function deleteComment(id: string): Promise<boolean> {
-  if (!supabaseEnabled) return true;
   try {
-    const { error } = await supabase.from('comments').delete().eq('id', id);
-    if (error) { console.error('[COMMENTS] delete error:', error.message); return false; }
+    await proxy({
+      action: 'delete',
+      filters: [{ col: 'id', op: 'eq', val: id }],
+    });
     return true;
   } catch (err) {
     console.error('[COMMENTS] delete exception:', err);
@@ -132,42 +120,22 @@ export async function deleteComment(id: string): Promise<boolean> {
   }
 }
 
-/**
- * Pull recent comments (newer than `sinceIso`) attached to any of the
- * given activity IDs. Used by NotificationBell to surface "someone
- * replied to your activity" alerts on the bell icon.
- *
- * Returns full Comment rows so the caller can filter by authorId (to
- * exclude your own replies) and build the alert body from c.authorName
- * and c.body. Sorted newest-first.
- */
 export async function getRecentCommentsOnActivities(
   activityIds: string[],
   sinceIso: string,
 ): Promise<Comment[]> {
-  if (!supabaseEnabled || activityIds.length === 0) return [];
+  if (activityIds.length === 0) return [];
   try {
-    const { data, error } = await supabase
-      .from('comments')
-      .select('*')
-      .eq('entity_type', 'activity')
-      .in('entity_id', activityIds)
-      .gte('created_at', sinceIso)
-      .order('created_at', { ascending: false })
-      .limit(50);
-    if (error) {
-      console.error('[COMMENTS] recent fetch error:', error.message);
-      return [];
-    }
-    return (data || []).map((r) => ({
-      id: r.id,
-      parentType: r.entity_type,
-      parentId: r.entity_id,
-      body: r.body,
-      authorId: r.author_id || '',
-      authorName: r.author_name || 'Unknown',
-      createdAt: r.created_at,
-    }));
+    const { items } = await proxy<{ items: Row[] }>({
+      action: 'select',
+      filters: [
+        { col: 'entity_type', op: 'eq', val: 'activity' },
+        { col: 'entity_id', op: 'in', val: activityIds },
+        { col: 'created_at', op: 'gte', val: sinceIso },
+      ],
+      order: [{ col: 'created_at', ascending: false }],
+    });
+    return (items ?? []).slice(0, 50).map(asComment);
   } catch (err) {
     console.error('[COMMENTS] recent exception:', err);
     return [];

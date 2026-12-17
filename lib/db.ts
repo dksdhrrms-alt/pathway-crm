@@ -1,12 +1,31 @@
-import { supabase, supabaseEnabled } from './supabase';
+/**
+ * Browser-side DB wrapper over /api/db/[table].
+ *
+ * Pattern-C refactor (2026-12-17): this file used to talk to Supabase
+ * directly via the browser anon key. All calls now go through the
+ * authenticated /api/db proxy (lib/supabaseServer + lib/apiAuth), which
+ * runs server-side with the service role key. The exported function
+ * shapes are unchanged so the ~dozen consumers (CRMContext, UserContext,
+ * RndExpenseModal, RndBudgetModal, BudgetTeamsModal, rnd page, etc.)
+ * don't need edits.
+ *
+ * Server-side callers that need columns this proxy strips (e.g. the
+ * `password` hash) import from lib/dbServer.ts instead.
+ */
 import type { Account, Contact, Opportunity, Activity, Task, AccountBudget, RndBudget, RndExpense, RndTeam, RndCategory, Project, BudgetTeam } from './data';
 import type { AppUser } from './users';
 import type { SaleRecord, UploadHistoryEntry } from './excelParser';
 import type { BudgetEntry } from './budgetStore';
 
+// `supabaseEnabled` was a boolean exported by lib/supabase.ts that
+// gated database calls when no env config existed. We re-export it as
+// `true` constant so legacy conditionals don't need to be removed;
+// if the server lacks SUPABASE_URL / service-role key the API routes
+// surface that at request time via a 500 (same effective behavior).
+export const supabaseEnabled = true;
+
 // ── snake_case ↔ camelCase helpers ──────────────────────────────────────────
 
-// eslint-disable-next-line @typescript-eslint/no-explicit-any
 const SNAKE_OVERRIDES: Record<string, string> = {
   linkedIn: 'linked_in', customerPO: 'customer_po', poNumber: 'po_number',
   isKeyMan: 'is_key_man', profilePhoto: 'profile_photo',
@@ -22,55 +41,34 @@ const SNAKE_OVERRIDES: Record<string, string> = {
   uploadBatchId: 'upload_batch_id', uploadedAt: 'uploaded_at', uploadedBy: 'uploaded_by',
   fileName: 'file_name', recordCount: 'record_count', skippedCount: 'skipped_count',
   budgetAmount: 'budget_amount',
-  // Account billing + shipping address columns (16-accounts-addresses.sql).
   billingStreet: 'billing_street', billingCity: 'billing_city', billingState: 'billing_state', billingZip: 'billing_zip',
   shippingStreet: 'shipping_street', shippingCity: 'shipping_city', shippingState: 'shipping_state', shippingZip: 'shipping_zip',
-  // Physical address — Street and ZIP are dedicated columns
-  // (19-accounts-physical-address.sql); City and State reuse the
-  // pre-existing `location` and `state` columns.
   physicalStreet: 'physical_street', physicalZip: 'physical_zip',
   companyType: 'company_type',
   expectedStartDate: 'expected_start_date',
   parentAccountId: 'parent_account_id',
   internalParticipants: 'internal_participants',
-  // Marketing project tracker (/projects). Without these, toSnake() leaves
-  // the keys camelCase and Supabase rejects them with PGRST204 "column not
-  // found in schema cache".
   startDate: 'start_date', endDate: 'end_date',
   completedAt: 'completed_at', sortOrder: 'sort_order',
   archivedAt: 'archived_at',
-  // Project sub-bars (timeline phases) — JSONB column.
   subBars: 'sub_bars',
-  // R&D expense column — same reason. (Already silently broken for the
-  // rnd table soft-delete; explicit mapping makes it deterministic.)
   annualAmount: 'annual_amount', updatedAt: 'updated_at',
-  // Budget Tracker dynamic teams (budget_teams). Without is_system mapping
-  // toSnake() leaves the key camelCase and the insert errors with column
-  // not found — surfaced as [object Object] before the BudgetTeamsModal
-  // unwrapped the Supabase error shape.
   isSystem: 'is_system',
   lastLoginAt: 'last_login_at',
   lastSeenAt: 'last_seen_at',
-  // Activities.is_important — per-activity "star" flag for the
-  // Weekly Report (data-migration/21-activity-important-flag.sql).
   isImportant: 'is_important',
-  // Activity "action item" + auto-generated Task back-reference
-  // (data-migration/38-activity-action-item.sql).
   actionItem: 'action_item',
   sourceActivityId: 'source_activity_id',
-  // Contact Org Map (data-migration/41-contact-org-map.sql).
   roleInDeal: 'role_in_deal',
   reportsToContactId: 'reports_to_contact_id',
   influenceScore: 'influence_score',
-  // Users.daily_email — opt-in flag for the weekday morning brief
-  // (data-migration/22-daily-email-flag.sql).
   dailyEmail: 'daily_email',
 };
 
 const CAMEL_OVERRIDES: Record<string, string> = {};
 for (const [camel, snake] of Object.entries(SNAKE_OVERRIDES)) CAMEL_OVERRIDES[snake] = camel;
 
-function toSnake(obj: any): Record<string, unknown> {
+export function toSnake(obj: Record<string, unknown>): Record<string, unknown> {
   const r: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
     r[SNAKE_OVERRIDES[k] || k] = v;
@@ -96,467 +94,514 @@ function genId(): string {
   return Math.random().toString(36).substring(2, 9);
 }
 
+// ── /api/db proxy helpers ──────────────────────────────────────────────────
+
+interface Filter { col: string; op: string; val: unknown }
+interface Order { col: string; ascending?: boolean }
+
+async function apiError(res: Response): Promise<Error> {
+  const p = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(p?.error || `request failed (${res.status})`);
+}
+
+async function dbSelect(
+  table: string,
+  opts: { columns?: string; filters?: Filter[]; order?: Order[]; range?: [number, number] } = {}
+): Promise<Record<string, unknown>[]> {
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'select', ...opts }),
+  });
+  if (!res.ok) throw await apiError(res);
+  const payload = (await res.json()) as { items?: Record<string, unknown>[] };
+  return payload.items ?? [];
+}
+
+async function dbInsert(
+  table: string,
+  rowOrRows: Record<string, unknown> | Record<string, unknown>[],
+  opts: { single?: boolean; returning?: boolean } = {},
+): Promise<unknown> {
+  const body: Record<string, unknown> = {
+    action: 'insert',
+    returning: opts.returning !== false,
+    single: !!opts.single,
+  };
+  if (Array.isArray(rowOrRows)) body.rows = rowOrRows;
+  else body.row = rowOrRows;
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiError(res);
+  const payload = (await res.json()) as { item?: unknown };
+  return payload.item;
+}
+
+async function dbUpsert(
+  table: string,
+  rowOrRows: Record<string, unknown> | Record<string, unknown>[],
+  opts: { onConflict?: string; single?: boolean; returning?: boolean } = {},
+): Promise<unknown> {
+  const body: Record<string, unknown> = {
+    action: 'upsert',
+    returning: opts.returning !== false,
+    single: !!opts.single,
+  };
+  if (opts.onConflict) body.onConflict = opts.onConflict;
+  if (Array.isArray(rowOrRows)) body.rows = rowOrRows;
+  else body.row = rowOrRows;
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  if (!res.ok) throw await apiError(res);
+  const payload = (await res.json()) as { item?: unknown };
+  return payload.item;
+}
+
+async function dbUpdate(
+  table: string,
+  patch: Record<string, unknown>,
+  filters: Filter[],
+): Promise<void> {
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'update', patch, filters, returning: false }),
+  });
+  if (!res.ok) throw await apiError(res);
+}
+
+async function dbDelete(table: string, filters: Filter[]): Promise<void> {
+  const res = await fetch(`/api/db/${table}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'delete', filters }),
+  });
+  if (!res.ok) throw await apiError(res);
+}
+
 // ── Users ───────────────────────────────────────────────────────────────────
 
 export async function dbGetUsers(): Promise<AppUser[]> {
-  if (!supabaseEnabled) return [];
-  // Explicit column list — never SELECT * here, otherwise the password
-  // column (bcrypt hash or, worst case, legacy plaintext) is shipped down
-  // to every client through the UserContext fetch.
-  const { data, error } = await supabase
-    .from('users')
-    .select('id, name, email, role, status, initials, team, phone, profile_photo, daily_email, trial_access_teams, created_at, last_login_at, last_seen_at')
-    .order('name')
-    .range(0, 9999);
-  if (error) throw error;
-  return mapRows<AppUser>(data || []);
+  // Explicit column list — never SELECT *. The /api/db proxy also
+  // strips `password` / `password_hash` from users responses, but the
+  // explicit list keeps the wire payload tight.
+  const cols = 'id, name, email, role, status, initials, team, phone, profile_photo, daily_email, trial_access_teams, created_at, last_login_at, last_seen_at';
+  const rows = await dbSelect('users', {
+    columns: cols,
+    order: [{ col: 'name' }],
+    range: [0, 9999],
+  });
+  return mapRows<AppUser>(rows);
 }
 
+/**
+ * Browser-safe user lookup — never returns the password hash (the
+ * /api/db proxy strips it). For a server-side auth flow that needs
+ * the hash, import `dbGetUserByEmailServer` from `./dbServer` instead.
+ */
 export async function dbGetUserByEmail(email: string): Promise<AppUser | null> {
-  if (!supabaseEnabled) return null;
-  const { data, error } = await supabase.from('users').select('*').eq('email', email.toLowerCase().trim()).single();
-  if (error || !data) return null;
-  return toCamel(data) as unknown as AppUser;
+  const rows = await dbSelect('users', {
+    filters: [{ col: 'email', op: 'eq', val: email.toLowerCase().trim() }],
+  });
+  if (!rows.length) return null;
+  return toCamel(rows[0]) as unknown as AppUser;
 }
 
 export async function dbCreateUser(user: Omit<AppUser, 'id'>): Promise<AppUser> {
   const id = genId();
-  const row = { id, ...toSnake(user) };
-  const { data, error } = await supabase.from('users').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as AppUser;
+  const row = { id, ...toSnake(user as unknown as Record<string, unknown>) };
+  const item = await dbInsert('users', row, { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as AppUser;
 }
 
 export async function dbUpdateUser(id: string, updates: Partial<AppUser>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('users').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'users',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteUser(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('users').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('users', [{ col: 'id', op: 'eq', val: id }]);
 }
 
 // ── Accounts ────────────────────────────────────────────────────────────────
 
 export async function dbGetAccounts(): Promise<Account[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('accounts').select('*').order('name').range(0, 9999);
-  if (error) throw error;
-  return mapRows<Account>(data || []);
+  const rows = await dbSelect('accounts', { order: [{ col: 'name' }], range: [0, 9999] });
+  return mapRows<Account>(rows);
 }
 
 export async function dbCreateAccount(acct: Account): Promise<Account> {
-  const row = toSnake(acct);
-  const { data, error } = await supabase.from('accounts').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Account;
+  const item = await dbInsert('accounts', toSnake(acct as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Account;
 }
 
 export async function dbUpdateAccount(id: string, updates: Partial<Account>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('accounts').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'accounts',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteAccounts(ids: string[]): Promise<void> {
-  if (!supabaseEnabled || ids.length === 0) return;
+  if (ids.length === 0) return;
+  // Clean up children first (same sequence as the old code).
   for (const id of ids) {
-    await supabase.from('contacts').delete().eq('account_id', id);
-    await supabase.from('opportunities').delete().eq('account_id', id);
-    await supabase.from('activities').delete().eq('account_id', id);
-    await supabase.from('tasks').delete().eq('related_account_id', id);
+    await dbDelete('contacts', [{ col: 'account_id', op: 'eq', val: id }]);
+    await dbDelete('opportunities', [{ col: 'account_id', op: 'eq', val: id }]);
+    await dbDelete('activities', [{ col: 'account_id', op: 'eq', val: id }]);
+    await dbDelete('tasks', [{ col: 'related_account_id', op: 'eq', val: id }]);
   }
-  const { error } = await supabase.from('accounts').delete().in('id', ids);
-  if (error) throw error;
+  await dbDelete('accounts', [{ col: 'id', op: 'in', val: ids }]);
 }
 
 // ── Contacts ────────────────────────────────────────────────────────────────
 
 export async function dbGetContacts(): Promise<Contact[]> {
-  if (!supabaseEnabled) return [];
-  // Exclude soft-deleted rows. archived_at IS NULL = active. The column
-  // was added by data-migration/03-archive-ghost-contacts.sql which
-  // archived 323 ghost contacts (no email + no account). Without this
-  // filter those rows would still appear in the UI even though they're
-  // logically deleted.
-  const { data, error } = await supabase
-    .from('contacts')
-    .select('*')
-    .is('archived_at', null)
-    .order('first_name')
-    .range(0, 9999);
-  if (error) throw error;
-  return mapRows<Contact>(data || []);
+  const rows = await dbSelect('contacts', {
+    filters: [{ col: 'archived_at', op: 'is', val: null }],
+    order: [{ col: 'first_name' }],
+    range: [0, 9999],
+  });
+  return mapRows<Contact>(rows);
 }
 
 export async function dbCreateContact(contact: Contact): Promise<Contact> {
-  const row = toSnake(contact);
-  const { data, error } = await supabase.from('contacts').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Contact;
+  const item = await dbInsert('contacts', toSnake(contact as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Contact;
 }
 
 export async function dbUpdateContact(id: string, updates: Partial<Contact>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('contacts').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'contacts',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteContacts(ids: string[]): Promise<void> {
-  if (!supabaseEnabled || ids.length === 0) return;
-  const { error } = await supabase.from('contacts').delete().in('id', ids);
-  if (error) throw error;
+  if (ids.length === 0) return;
+  await dbDelete('contacts', [{ col: 'id', op: 'in', val: ids }]);
 }
 
 // ── Opportunities ───────────────────────────────────────────────────────────
 
 export async function dbGetOpportunities(): Promise<Opportunity[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('opportunities').select('*').order('created_date', { ascending: false }).range(0, 9999);
-  if (error) throw error;
-  return mapRows<Opportunity>(data || []);
+  const rows = await dbSelect('opportunities', {
+    order: [{ col: 'created_date', ascending: false }],
+    range: [0, 9999],
+  });
+  return mapRows<Opportunity>(rows);
 }
 
 export async function dbCreateOpportunity(opp: Opportunity): Promise<Opportunity> {
-  const row = toSnake(opp);
-  const { data, error } = await supabase.from('opportunities').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Opportunity;
+  const item = await dbInsert('opportunities', toSnake(opp as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Opportunity;
 }
 
 export async function dbUpdateOpportunity(id: string, updates: Partial<Opportunity>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('opportunities').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'opportunities',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteOpportunity(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('opportunities').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('opportunities', [{ col: 'id', op: 'eq', val: id }]);
 }
 
 // ── Tasks ───────────────────────────────────────────────────────────────────
 
 export async function dbGetTasks(): Promise<Task[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('tasks').select('*').order('due_date').range(0, 9999);
-  if (error) throw error;
-  return mapRows<Task>(data || []);
+  const rows = await dbSelect('tasks', {
+    order: [{ col: 'due_date' }],
+    range: [0, 9999],
+  });
+  return mapRows<Task>(rows);
 }
 
 export async function dbCreateTask(task: Task): Promise<Task> {
-  const row = toSnake(task);
-  const { data, error } = await supabase.from('tasks').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Task;
+  const item = await dbInsert('tasks', toSnake(task as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Task;
 }
 
 export async function dbUpdateTask(id: string, updates: Partial<Task>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('tasks').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'tasks',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteTask(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('tasks').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('tasks', [{ col: 'id', op: 'eq', val: id }]);
 }
 
 // ── Activities ──────────────────────────────────────────────────────────────
 
 export async function dbGetActivities(): Promise<Activity[]> {
-  if (!supabaseEnabled) return [];
-  // Exclude soft-deleted activities. archived_at IS NULL = active.
-  // The column was added by data-migration/04-cleanup-orphan-activities.sql
-  // (which archived 56 fully-orphan rows) and is also used by
-  // 05-dedupe-activities.sql (which archived 27 duplicate rows).
-  const { data, error } = await supabase
-    .from('activities')
-    .select('*')
-    .is('archived_at', null)
-    .order('date', { ascending: false })
-    .range(0, 9999);
-  if (error) throw error;
-  return mapRows<Activity>(data || []);
+  const rows = await dbSelect('activities', {
+    filters: [{ col: 'archived_at', op: 'is', val: null }],
+    order: [{ col: 'date', ascending: false }],
+    range: [0, 9999],
+  });
+  return mapRows<Activity>(rows);
 }
 
 export async function dbCreateActivity(act: Activity): Promise<Activity> {
-  const row = toSnake(act);
-  const { data, error } = await supabase.from('activities').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Activity;
+  const item = await dbInsert('activities', toSnake(act as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Activity;
 }
 
 export async function dbDeleteActivity(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('activities').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('activities', [{ col: 'id', op: 'eq', val: id }]);
 }
 
 export async function dbUpdateActivity(id: string, updates: Partial<Activity>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('activities').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'activities',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 // ── Sale Records ────────────────────────────────────────────────────────────
 
 export async function dbGetSaleRecords(): Promise<SaleRecord[]> {
-  if (!supabaseEnabled) return [];
-  // Supabase max_rows=1000, fetch in batches
-  const batch1 = await supabase.from('sale_records').select('*').order('date', { ascending: false }).range(0, 999);
-  const batch2 = await supabase.from('sale_records').select('*').order('date', { ascending: false }).range(1000, 1999);
-  const batch3 = await supabase.from('sale_records').select('*').order('date', { ascending: false }).range(2000, 2999);
-  const all = [...(batch1.data || []), ...(batch2.data || []), ...(batch3.data || [])];
-  return mapRows<SaleRecord>(all);
+  // Supabase default max_rows is 1000; the old code pulled three
+  // ranges in parallel. Mirror that behavior over the API proxy.
+  const [r1, r2, r3] = await Promise.all([
+    dbSelect('sale_records', { order: [{ col: 'date', ascending: false }], range: [0, 999] }),
+    dbSelect('sale_records', { order: [{ col: 'date', ascending: false }], range: [1000, 1999] }),
+    dbSelect('sale_records', { order: [{ col: 'date', ascending: false }], range: [2000, 2999] }),
+  ]);
+  return mapRows<SaleRecord>([...r1, ...r2, ...r3]);
 }
 
 export async function dbCreateSaleRecords(records: SaleRecord[]): Promise<void> {
-  if (!supabaseEnabled || records.length === 0) return;
-  const rows = records.map((r) => toSnake(r));
-  // Insert in batches of 500
+  if (records.length === 0) return;
+  const rows = records.map((r) => toSnake(r as unknown as Record<string, unknown>));
   for (let i = 0; i < rows.length; i += 500) {
     const batch = rows.slice(i, i + 500);
-    const { error } = await supabase.from('sale_records').insert(batch);
-    if (error) throw error;
+    await dbInsert('sale_records', batch, { returning: false });
   }
 }
 
 export async function dbDeleteSaleRecordsByBatch(batchId: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('sale_records').delete().eq('upload_batch_id', batchId);
-  if (error) throw error;
+  await dbDelete('sale_records', [{ col: 'upload_batch_id', op: 'eq', val: batchId }]);
 }
 
 export async function dbDeleteAllSaleRecords(): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('sale_records').delete().neq('id', '');
-  if (error) throw error;
+  // Guard-rail in the proxy requires filters, so send a "match
+  // everything" filter.
+  await dbDelete('sale_records', [{ col: 'id', op: 'neq', val: '' }]);
 }
 
 // ── Upload History ──────────────────────────────────────────────────────────
 
 export async function dbGetUploadHistory(): Promise<UploadHistoryEntry[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('upload_history').select('*').order('uploaded_at', { ascending: false }).range(0, 9999);
-  if (error) throw error;
-  return mapRows<UploadHistoryEntry>(data || []);
+  const rows = await dbSelect('upload_history', {
+    order: [{ col: 'uploaded_at', ascending: false }],
+    range: [0, 9999],
+  });
+  return mapRows<UploadHistoryEntry>(rows);
 }
 
 export async function dbCreateUploadHistory(entry: UploadHistoryEntry): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('upload_history').insert(toSnake(entry));
-  if (error) throw error;
+  await dbInsert('upload_history', toSnake(entry as unknown as Record<string, unknown>), { returning: false });
 }
 
 export async function dbDeleteUploadHistory(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('upload_history').delete().eq('id', id);
-  if (error) throw error;
+  await dbDelete('upload_history', [{ col: 'id', op: 'eq', val: id }]);
 }
 
 export async function dbDeleteAllUploadHistory(): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('upload_history').delete().neq('id', '');
-  if (error) throw error;
+  await dbDelete('upload_history', [{ col: 'id', op: 'neq', val: '' }]);
 }
 
 // ── Sales Budgets ───────────────────────────────────────────────────────────
 
 export async function dbGetBudgets(year: number, category: string): Promise<BudgetEntry[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('sales_budgets').select('*').eq('year', year).eq('category', category);
-  if (error) throw error;
-  return mapRows<BudgetEntry>(data || []);
+  const rows = await dbSelect('sales_budgets', {
+    filters: [
+      { col: 'year', op: 'eq', val: year },
+      { col: 'category', op: 'eq', val: category },
+    ],
+  });
+  return mapRows<BudgetEntry>(rows);
 }
 
 export async function dbUpsertBudget(entry: BudgetEntry): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('sales_budgets').upsert(toSnake(entry), { onConflict: 'id' });
-  if (error) throw error;
+  await dbUpsert(
+    'sales_budgets',
+    toSnake(entry as unknown as Record<string, unknown>),
+    { onConflict: 'id', returning: false },
+  );
 }
 
 // ── Account Budgets ─────────────────────────────────────────────────────────
 
 export async function dbGetAccountBudgets(): Promise<AccountBudget[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('account_budgets').select('*');
-  if (error) { console.error('[DB] account_budgets error:', error.message); return []; }
-  return mapRows<AccountBudget>(data || []);
+  try {
+    const rows = await dbSelect('account_budgets');
+    return mapRows<AccountBudget>(rows);
+  } catch (e) {
+    console.error('[DB] account_budgets error:', (e as Error).message);
+    return [];
+  }
 }
 
-export async function dbUpsertAccountBudget(accountName: string, year: number, month: number, amount: number, category: string): Promise<void> {
-  if (!supabaseEnabled) return;
+export async function dbUpsertAccountBudget(
+  accountName: string, year: number, month: number, amount: number, category: string
+): Promise<void> {
   const id = `ab-${accountName}-${year}-${month}`.replace(/[^a-zA-Z0-9-]/g, '_');
-  const { error } = await supabase.from('account_budgets').upsert({
-    id, account_name: accountName, year, month, budget_amount: amount, category,
-  }, { onConflict: 'id' });
-  if (error) throw error;
+  await dbUpsert(
+    'account_budgets',
+    { id, account_name: accountName, year, month, budget_amount: amount, category },
+    { onConflict: 'id', returning: false },
+  );
 }
 
 // ── R&D Budgets ─────────────────────────────────────────────────────────────
 
 export async function dbGetRndBudgets(): Promise<RndBudget[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase.from('rnd_budgets').select('*').order('year', { ascending: false });
-  if (error) { console.error('[DB] rnd_budgets error:', error.message); return []; }
-  return mapRows<RndBudget>(data || []);
+  try {
+    const rows = await dbSelect('rnd_budgets', { order: [{ col: 'year', ascending: false }] });
+    return mapRows<RndBudget>(rows);
+  } catch (e) {
+    console.error('[DB] rnd_budgets error:', (e as Error).message);
+    return [];
+  }
 }
 
-export async function dbUpsertRndBudget(year: number, team: RndTeam, category: RndCategory, annualAmount: number, notes?: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  // Deterministic id — one row per (year, team, category). Category is
-  // 'rnd' or 'event' so R&D and Event allocations don't collide.
+export async function dbUpsertRndBudget(
+  year: number, team: RndTeam, category: RndCategory, annualAmount: number, notes?: string
+): Promise<void> {
   const id = `rnd-budget-${year}-${team}-${category}`;
-  const { error } = await supabase.from('rnd_budgets').upsert(
+  await dbUpsert(
+    'rnd_budgets',
     { id, year, team, category, annual_amount: annualAmount, notes: notes ?? null, updated_at: new Date().toISOString() },
-    { onConflict: 'id' },
+    { onConflict: 'id', returning: false },
   );
-  if (error) throw error;
 }
 
 // ── R&D Expenses ────────────────────────────────────────────────────────────
 
 export async function dbGetRndExpenses(): Promise<RndExpense[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase
-    .from('rnd_expenses')
-    .select('*')
-    .is('archived_at', null)
-    .order('year', { ascending: false })
-    .order('month', { ascending: true });
-  if (error) { console.error('[DB] rnd_expenses error:', error.message); return []; }
-  return mapRows<RndExpense>(data || []);
+  try {
+    const rows = await dbSelect('rnd_expenses', {
+      filters: [{ col: 'archived_at', op: 'is', val: null }],
+      order: [
+        { col: 'year', ascending: false },
+        { col: 'month', ascending: true },
+      ],
+    });
+    return mapRows<RndExpense>(rows);
+  } catch (e) {
+    console.error('[DB] rnd_expenses error:', (e as Error).message);
+    return [];
+  }
 }
 
 export async function dbCreateRndExpense(expense: RndExpense): Promise<RndExpense> {
-  const row = toSnake(expense);
-  const { data, error } = await supabase.from('rnd_expenses').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as RndExpense;
+  const item = await dbInsert(
+    'rnd_expenses',
+    toSnake(expense as unknown as Record<string, unknown>),
+    { single: true },
+  );
+  return toCamel(item as Record<string, unknown>) as unknown as RndExpense;
 }
 
 export async function dbUpdateRndExpense(id: string, updates: Partial<RndExpense>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const { error } = await supabase.from('rnd_expenses').update(toSnake(updates)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'rnd_expenses',
+    toSnake(updates as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteRndExpense(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  // Soft delete via archived_at — preserves history and matches the rest
-  // of the codebase (contacts, activities) post data-migration/03+04.
-  const { error } = await supabase
-    .from('rnd_expenses')
-    .update({ archived_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  // Soft delete via archived_at — preserves history.
+  await dbUpdate(
+    'rnd_expenses',
+    { archived_at: new Date().toISOString() },
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 // ── Budget Tracker — dynamic team labels ────────────────────────────────────
-// Mirrors the budget_teams table (see supabase/budget_teams_schema.sql).
-// Returns every label including the system-protected 'other' so callers can
-// render it but disable Edit / Delete for is_system rows.
 
 export async function dbListBudgetTeams(): Promise<BudgetTeam[]> {
-  if (!supabaseEnabled) return [];
-  const { data, error } = await supabase
-    .from('budget_teams')
-    .select('*')
-    .order('sort_order', { ascending: true });
-  if (error) { console.error('[DB] budget_teams list error:', error.message); return []; }
-  return mapRows<BudgetTeam>(data || []);
+  try {
+    const rows = await dbSelect('budget_teams', { order: [{ col: 'sort_order' }] });
+    return mapRows<BudgetTeam>(rows);
+  } catch (e) {
+    console.error('[DB] budget_teams list error:', (e as Error).message);
+    return [];
+  }
 }
 
 export async function dbCreateBudgetTeam(team: BudgetTeam): Promise<BudgetTeam | null> {
-  if (!supabaseEnabled) return null;
-  const row = toSnake({ ...team, isSystem: team.isSystem ?? false });
-  const { data, error } = await supabase
-    .from('budget_teams')
-    .insert(row)
-    .select()
-    .single();
-  if (error) { console.error('[DB] budget_teams create error:', error.message); throw error; }
-  return toCamel(data) as unknown as BudgetTeam;
+  try {
+    const row = toSnake({ ...team, isSystem: team.isSystem ?? false } as unknown as Record<string, unknown>);
+    const item = await dbInsert('budget_teams', row, { single: true });
+    return toCamel(item as Record<string, unknown>) as unknown as BudgetTeam;
+  } catch (e) {
+    console.error('[DB] budget_teams create error:', (e as Error).message);
+    throw e;
+  }
 }
 
 export async function dbUpdateBudgetTeam(id: string, updates: Partial<BudgetTeam>): Promise<void> {
-  if (!supabaseEnabled) return;
-  const payload = toSnake({ ...updates, updatedAt: new Date().toISOString() });
-  const { error } = await supabase.from('budget_teams').update(payload).eq('id', id);
-  if (error) throw error;
+  const payload = toSnake({ ...updates, updatedAt: new Date().toISOString() } as unknown as Record<string, unknown>);
+  await dbUpdate('budget_teams', payload, [{ col: 'id', op: 'eq', val: id }]);
 }
 
-/**
- * Delete a team. If `reassignTo` is provided, every rnd_budgets/rnd_expenses
- * row that refers to this team is first moved to the target team — typically
- * the system-protected 'other'. The team row itself is removed last so we
- * never end up with orphaned references on partial failure.
- *
- * The system-protected row ('other') itself cannot be deleted — the caller
- * (UI) should hide the Delete button for is_system entries; this function
- * additionally rejects the call as a defensive backstop.
- */
 export async function dbDeleteBudgetTeam(id: string, reassignTo: string = 'other'): Promise<void> {
-  if (!supabaseEnabled) return;
   if (id === reassignTo) throw new Error('cannot reassign team to itself');
-  // 1) reassign budgets — combine with existing 'other' rows of the same
-  //    (year, category) by deleting the about-to-be-orphaned rows first
-  //    and then nuking the team row; the unique (year, team, category)
-  //    constraint would otherwise reject the UPDATE.
-  // We take a simpler path: delete the doomed team's budget rows outright
-  // (the user is removing the team, so its annual amounts go with it).
-  const { error: bErr } = await supabase.from('rnd_budgets').delete().eq('team', id);
-  if (bErr) throw bErr;
-  // 2) reassign expenses to the fallback team so historical spend is preserved
-  const { error: eErr } = await supabase
-    .from('rnd_expenses')
-    .update({ team: reassignTo })
-    .eq('team', id);
-  if (eErr) throw eErr;
-  // 3) finally remove the team row
-  const { error: tErr } = await supabase
-    .from('budget_teams')
-    .delete()
-    .eq('id', id)
-    .eq('is_system', false);  // double-protect against deleting 'other'
-  if (tErr) throw tErr;
+  // 1) delete rnd_budgets rows belonging to the team being removed
+  await dbDelete('rnd_budgets', [{ col: 'team', op: 'eq', val: id }]);
+  // 2) reassign rnd_expenses to the fallback team
+  await dbUpdate('rnd_expenses', { team: reassignTo }, [{ col: 'team', op: 'eq', val: id }]);
+  // 3) remove the team row (is_system=false double-protection)
+  await dbDelete('budget_teams', [
+    { col: 'id', op: 'eq', val: id },
+    { col: 'is_system', op: 'eq', val: false },
+  ]);
 }
-
 
 // ── Projects (marketing tracker) ────────────────────────────────────────────
 
 export async function dbGetProjects(): Promise<Project[]> {
-  if (!supabaseEnabled) return [];
-  // Filter archived; sort_order asc keeps user-defined row ordering on the
-  // Gantt stable across reloads. created_at is the tie-breaker.
-  const { data, error } = await supabase
-    .from('projects')
-    .select('*')
-    .is('archived_at', null)
-    .order('sort_order', { ascending: true })
-    .order('created_at', { ascending: true });
-  if (error) { console.error('[DB] projects error:', error.message); return []; }
-  return mapRows<Project>(data || []);
+  try {
+    const rows = await dbSelect('projects', {
+      filters: [{ col: 'archived_at', op: 'is', val: null }],
+      order: [{ col: 'sort_order' }, { col: 'created_at' }],
+    });
+    return mapRows<Project>(rows);
+  } catch (e) {
+    console.error('[DB] projects error:', (e as Error).message);
+    return [];
+  }
 }
 
 export async function dbCreateProject(project: Project): Promise<Project> {
-  const row = toSnake(project);
-  const { data, error } = await supabase.from('projects').insert(row).select().single();
-  if (error) throw error;
-  return toCamel(data) as unknown as Project;
+  const item = await dbInsert('projects', toSnake(project as unknown as Record<string, unknown>), { single: true });
+  return toCamel(item as Record<string, unknown>) as unknown as Project;
 }
 
 export async function dbUpdateProject(id: string, updates: Partial<Project>): Promise<void> {
-  if (!supabaseEnabled) return;
-  // Auto-stamp completed_at when stage flips to 'completed', and clear it
-  // when stage moves back to anything else. Caller doesn't need to manage
-  // this field; it's purely derived from stage transitions.
+  // Auto-stamp completed_at on stage transitions — same policy as before.
   const patch: Partial<Project> = { ...updates };
   if (Object.prototype.hasOwnProperty.call(updates, 'stage')) {
     if (updates.stage === 'completed') {
@@ -565,27 +610,26 @@ export async function dbUpdateProject(id: string, updates: Partial<Project>): Pr
       patch.completedAt = null;
     }
   }
-  const { error } = await supabase.from('projects').update(toSnake(patch)).eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'projects',
+    toSnake(patch as unknown as Record<string, unknown>),
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
 export async function dbDeleteProject(id: string): Promise<void> {
-  if (!supabaseEnabled) return;
-  // Soft delete — matches contacts / activities / rnd_expenses pattern.
-  const { error } = await supabase
-    .from('projects')
-    .update({ archived_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  await dbUpdate(
+    'projects',
+    { archived_at: new Date().toISOString() },
+    [{ col: 'id', op: 'eq', val: id }],
+  );
 }
 
-/** Bulk-update sort_order after drag-and-drop reorder. Sequential awaits
- *  are fine here — reorders are at most a handful of rows. */
 export async function dbReorderProjects(orderedIds: string[]): Promise<void> {
-  if (!supabaseEnabled || orderedIds.length === 0) return;
+  if (orderedIds.length === 0) return;
   await Promise.all(
     orderedIds.map((id, idx) =>
-      supabase.from('projects').update({ sort_order: idx }).eq('id', id),
+      dbUpdate('projects', { sort_order: idx }, [{ col: 'id', op: 'eq', val: id }]),
     ),
   );
 }
@@ -593,10 +637,9 @@ export async function dbReorderProjects(orderedIds: string[]): Promise<void> {
 // ── Connection test ─────────────────────────────────────────────────────────
 
 export async function testConnection(): Promise<boolean> {
-  if (!supabaseEnabled) return false;
   try {
-    const { error } = await supabase.from('users').select('id').limit(1);
-    return !error;
+    await dbSelect('users', { columns: 'id', range: [0, 0] });
+    return true;
   } catch {
     return false;
   }
