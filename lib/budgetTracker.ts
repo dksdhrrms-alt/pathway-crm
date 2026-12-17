@@ -20,17 +20,32 @@
 
 export type BudgetScope = 'rnd' | 'marketing';
 
-/** Four canonical teams — mirror of the CRM's existing taxonomy
+/** All possible budget teams — mirror of the CRM's existing taxonomy
  *  (Trial animalGroup / users.team). Hardcoded on purpose so admins
- *  don't have to maintain a parallel list. */
-export const BUDGET_TEAMS = [
-  { id: 'poultry',   label: 'Poultry' },
-  { id: 'swine',     label: 'Swine' },
-  { id: 'ruminants', label: 'Ruminants' },
-  { id: 'latam',     label: 'LATAM' },
+ *  don't have to maintain a parallel list.
+ *
+ *  'other' is the R&D-only catch-all for New Product Development spend
+ *  that doesn't cleanly map to a species team. Marketing hides it. */
+const ALL_BUDGET_TEAMS = [
+  { id: 'poultry',   label: 'Poultry',        scopes: ['rnd', 'marketing'] as const },
+  { id: 'swine',     label: 'Swine',          scopes: ['rnd', 'marketing'] as const },
+  { id: 'ruminants', label: 'Ruminants',      scopes: ['rnd', 'marketing'] as const },
+  { id: 'latam',     label: 'LATAM',          scopes: ['rnd', 'marketing'] as const },
+  { id: 'other',     label: 'Other (NPD)',    scopes: ['rnd'] as const },
 ] as const;
 
-export type TeamId = typeof BUDGET_TEAMS[number]['id'];
+export type TeamId = typeof ALL_BUDGET_TEAMS[number]['id'];
+
+/** Teams a given scope renders, in display order. */
+export function teamsForScope(scope: BudgetScope): { id: TeamId; label: string }[] {
+  return ALL_BUDGET_TEAMS
+    .filter((t) => (t.scopes as readonly string[]).includes(scope))
+    .map(({ id, label }) => ({ id, label }));
+}
+
+/** Legacy export — defaults to the R&D list (superset). Prefer
+ *  teamsForScope(scope) in new call sites. */
+export const BUDGET_TEAMS = teamsForScope('rnd');
 
 export interface BudgetPlan {
   id: string;
@@ -112,8 +127,36 @@ export async function listPlans(scope: BudgetScope, year: number): Promise<Budge
   return (payload.items ?? []).map(asPlan);
 }
 
-/** Upsert the planned amount for one (scope, team, year, month) cell.
- *  Inline grid edit calls this on blur. */
+/** Upsert the ANNUAL plan for one (scope, team, year). We re-use the
+ *  existing budget_plans table with the convention `month = 0` meaning
+ *  "annual rollup", which keeps the row model and unique constraint
+ *  (scope, team, year, month) intact without a schema migration. */
+export async function upsertAnnualPlan(input: {
+  scope: BudgetScope; team: TeamId; year: number; plannedAmount: number;
+}): Promise<void> {
+  const row = {
+    scope: input.scope,
+    team: input.team,
+    year: input.year,
+    month: 0,                // 0 = annual
+    planned_amount: input.plannedAmount,
+    updated_at: new Date().toISOString(),
+  };
+  const res = await fetch('/api/db/budget_plans', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      action: 'upsert', row,
+      onConflict: 'scope,team,year,month',
+      returning: false,
+    }),
+  });
+  if (!res.ok) throw await apiError(res);
+}
+
+/** @deprecated — kept as a thin alias so the old per-month inline edit
+ *  path doesn't break if anything still calls it. Any month value is
+ *  accepted but only (month === 0) rows are read by the new UI. */
 export async function upsertPlan(input: {
   scope: BudgetScope; team: TeamId; year: number; month: number;
   plannedAmount: number;
@@ -209,42 +252,68 @@ export async function deleteExpense(id: string): Promise<void> {
 
 // ─── Derived helpers ─────────────────────────────────────────
 
-export interface CellSummary {
-  planned: number;
-  spent: number;
-  over: boolean;    // spent > planned
-  pctOfPlan: number; // 0..1+
+/** Per-team summary: one annual budget + monthly spend buckets +
+ *  cumulative YTD. The UI's grid row renders straight from this. */
+export interface TeamSummary {
+  team: TeamId;
+  annual: number;                 // annual plan (0 when unset)
+  monthly: number[];              // 12 entries, spend per month (index 0 = Jan)
+  cumulative: number[];           // 12 entries, YTD at end of each month
+  ytdSpent: number;               // total spent in year (= cumulative[11])
+  pctOfAnnual: number;            // ytdSpent / annual, 0 when annual=0
+  monthlyFairShare: number;       // annual / 12 — threshold for red fill
 }
 
-/** Build a quick lookup from `(team,month)` → cell summary. */
-export function buildGrid(
+/** Build one TeamSummary per team the given scope renders. */
+export function buildTeamSummaries(
   plans: BudgetPlan[], expenses: BudgetExpense[],
-): Map<string, CellSummary> {
-  const grid = new Map<string, CellSummary>();
+  scope: BudgetScope = 'rnd',
+): TeamSummary[] {
+  // Annual plan lookup — month = 0 is the convention for "annual".
+  // Fall back to the sum of month-level rows if a scope has legacy
+  // monthly-only data from before the redesign.
+  const annualByTeam = new Map<TeamId, number>();
+  const monthlySumByTeam = new Map<TeamId, number>();
   for (const p of plans) {
-    const key = `${p.team}:${p.month}`;
-    grid.set(key, { planned: p.plannedAmount, spent: 0, over: false, pctOfPlan: 0 });
+    if (p.month === 0) {
+      annualByTeam.set(p.team, p.plannedAmount);
+    } else {
+      monthlySumByTeam.set(p.team, (monthlySumByTeam.get(p.team) ?? 0) + p.plannedAmount);
+    }
   }
-  for (const e of expenses) {
-    const key = `${e.team}:${e.month}`;
-    const cur = grid.get(key) ?? { planned: 0, spent: 0, over: false, pctOfPlan: 0 };
-    cur.spent += e.amount;
-    grid.set(key, cur);
-  }
-  // Second pass: compute over / pctOfPlan after all spent is summed.
-  for (const [k, v] of grid) {
-    v.over = v.planned > 0 && v.spent > v.planned;
-    v.pctOfPlan = v.planned > 0 ? v.spent / v.planned : (v.spent > 0 ? 1 : 0);
-    grid.set(k, v);
-  }
-  return grid;
+  return teamsForScope(scope).map(({ id: team }) => {
+    const monthly = Array(12).fill(0) as number[];
+    for (const e of expenses) {
+      if (e.team === team && e.month >= 1 && e.month <= 12) {
+        monthly[e.month - 1] += e.amount;
+      }
+    }
+    const cumulative = monthly.reduce<number[]>((acc, v) => {
+      acc.push((acc.length ? acc[acc.length - 1] : 0) + v);
+      return acc;
+    }, []);
+    const annual = annualByTeam.get(team) ?? monthlySumByTeam.get(team) ?? 0;
+    const ytdSpent = cumulative[11] ?? 0;
+    return {
+      team,
+      annual,
+      monthly, cumulative,
+      ytdSpent,
+      pctOfAnnual: annual > 0 ? ytdSpent / annual : 0,
+      monthlyFairShare: annual > 0 ? annual / 12 : 0,
+    };
+  });
 }
 
-export function summarize(plans: BudgetPlan[], expenses: BudgetExpense[]) {
-  const annualPlanned = plans.reduce((s, p) => s + p.plannedAmount, 0);
-  const ytdSpent = expenses.reduce((s, e) => s + e.amount, 0);
+export function summarize(
+  plans: BudgetPlan[], expenses: BudgetExpense[],
+  scope: BudgetScope = 'rnd',
+) {
+  const summaries = buildTeamSummaries(plans, expenses, scope);
+  const annualPlanned = summaries.reduce((s, t) => s + t.annual, 0);
+  const ytdSpent = summaries.reduce((s, t) => s + t.ytdSpent, 0);
   const remaining = annualPlanned - ytdSpent;
-  return { annualPlanned, ytdSpent, remaining };
+  return { annualPlanned, ytdSpent, remaining, summaries };
 }
 
 export function fmtMoney(n: number): string {
