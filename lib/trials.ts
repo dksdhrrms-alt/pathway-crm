@@ -1,24 +1,12 @@
 /**
- * Trial Tracker — CRUD wrapper for `trials` + `trial_updates`
- * (data-migration/36-trials.sql).
+ * Trial Tracker — browser-side wrapper over /api/trials and
+ * /api/trial-updates. Pattern-C refactor (2026-12-17): used to talk to
+ * Supabase directly from the browser via the anon key. The export
+ * surface is unchanged so app/trials/page.tsx needs no edits.
  *
- * The marketing team was running this flow outside the CRM
- * (monogastric-trials.vercel.app) and asked for it to live here so
- * weekly reports can be assembled in one place. See
- *   app/trials/page.tsx           — 3-tab UI (tracker / history / report)
- *   app/api/ai/generate-weekly-report/route.ts — auto-fills Trial rows
- *
- * Kept in its own module (not db.ts) to avoid touching that hot
- * spot; mirrors lib/productCatalog.ts and lib/inventory.ts.
+ * Server-side callers (crons, AI routes, generate-weekly-report) go to
+ * Supabase directly with the service role key and do NOT use this file.
  */
-
-import { createClient } from '@supabase/supabase-js';
-
-function sb() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
 
 // ── Types ─────────────────────────────────────────────────────
 
@@ -44,17 +32,13 @@ export const TRIAL_STAGES: TrialStage[] = [
 export type TrialHealth = 'Green' | 'Amber' | 'Red';
 export const TRIAL_HEALTHS: TrialHealth[] = ['Green', 'Amber', 'Red'];
 
-/** Phase options per animal group. Free-form in the DB; this map
- *  drives the UI dropdown. The last entry is a catch-all "Other X"
- *  so admins never get stuck on an uncovered phase. */
+/** Phase options per animal group. */
 export const PHASES_BY_GROUP: Record<AnimalGroup, string[]> = {
   Poultry:         ['Broiler', 'Layer', 'Turkey', 'Other Poultry'],
   Swine:           ['Nursery', 'Grower', 'Finisher', 'Wean-to-Finish', 'Gestation', 'Lactation', 'Other Swine'],
   'Poultry/Swine': ['Mixed Poultry/Swine'],
   Ruminants:       ['Dairy', 'Beef', 'Calf', 'Other Ruminants'],
   LATAM:           ['Monogastric (LATAM)', 'Ruminants (LATAM)', 'Other LATAM'],
-  // Common R&D projects (Saponix, GroMega, BP-Lysine, Healthy Dog,
-  // etc.) are tracked by project stage rather than animal species.
   Common:          ['Stage 1', 'Stage 2', 'Stage 3', 'Stage 4', 'Stage 5', 'Completed', 'Other R&D'],
 };
 
@@ -64,14 +48,7 @@ export interface Trial {
   animalGroup: AnimalGroup;
   phase: string;
   finishedAt: string | null;
-  /** Expected trial start date (YYYY-MM-DD). Populated only after the
-   *  trial is actually scheduled (contract signed). Used together
-   *  with `projectedEndDate` to drive the Timeline view on /trials
-   *  so marketing can see upcoming work on a calendar. */
   projectedStartDate: string | null;
-  /** Expected wrap-up date (YYYY-MM-DD). Partner of
-   *  projectedStartDate — a trial only appears on the Timeline
-   *  view when BOTH are set. */
   projectedEndDate: string | null;
   createdBy: string | null;
   createdAt: string;
@@ -81,7 +58,6 @@ export interface Trial {
 export interface TrialUpdate {
   id: string;
   trialId: string;
-  /** YYYY-MM-DD — the Wednesday the reporting week ends on. */
   weekEnding: string;
   dueDate: string | null;
   stage: TrialStage;
@@ -131,65 +107,72 @@ function asUpdate(r: UpdateRow): TrialUpdate {
   };
 }
 
+async function asError(res: Response): Promise<Error> {
+  const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(payload?.error || `request failed (${res.status})`);
+}
+
 // ── Trials ───────────────────────────────────────────────────
 
 export async function listTrials(): Promise<Trial[]> {
-  const { data, error } = await sb()
-    .from('trials').select('*').order('name');
-  if (error) throw error;
-  return (data as TrialRow[]).map(asTrial);
+  const res = await fetch('/api/trials', { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: TrialRow[] };
+  return (payload.items ?? []).map(asTrial);
 }
 
 export async function upsertTrial(
   input: Partial<Trial> & { name: string; animalGroup: AnimalGroup; phase: string },
 ): Promise<Trial> {
-  const payload: Record<string, unknown> = {
-    name: input.name.trim(),
-    animal_group: input.animalGroup,
-    phase: input.phase,
-    finished_at: input.finishedAt ?? null,
-    projected_start_date: input.projectedStartDate ?? null,
-    projected_end_date: input.projectedEndDate ?? null,
-    updated_at: new Date().toISOString(),
-  };
-  if (input.id) payload.id = input.id;
-  if (input.createdBy && !input.id) payload.created_by = input.createdBy;
-  const { data, error } = await sb()
-    .from('trials').upsert(payload).select('*').single();
-  if (error) throw error;
-  return asTrial(data as TrialRow);
+  const res = await fetch('/api/trials', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: input.id,
+      name: input.name,
+      animalGroup: input.animalGroup,
+      phase: input.phase,
+      finishedAt: input.finishedAt ?? null,
+      projectedStartDate: input.projectedStartDate ?? null,
+      projectedEndDate: input.projectedEndDate ?? null,
+    }),
+  });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { item?: TrialRow };
+  if (!payload.item) throw new Error('empty response from /api/trials');
+  return asTrial(payload.item);
 }
 
 export async function finishTrial(id: string): Promise<void> {
-  const { error } = await sb()
-    .from('trials')
-    .update({ finished_at: new Date().toISOString(), updated_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/trials/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'finish' }),
+  });
+  if (!res.ok) throw await asError(res);
 }
 
 export async function reopenTrial(id: string): Promise<void> {
-  const { error } = await sb()
-    .from('trials')
-    .update({ finished_at: null, updated_at: new Date().toISOString() })
-    .eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/trials/${encodeURIComponent(id)}`, {
+    method: 'PATCH',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ action: 'reopen' }),
+  });
+  if (!res.ok) throw await asError(res);
 }
 
 export async function deleteTrial(id: string): Promise<void> {
-  // trial_updates has ON DELETE CASCADE so children drop with the parent.
-  const { error } = await sb().from('trials').delete().eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/trials/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw await asError(res);
 }
 
 // ── Updates ──────────────────────────────────────────────────
 
 export async function listUpdates(): Promise<TrialUpdate[]> {
-  const { data, error } = await sb()
-    .from('trial_updates').select('*')
-    .order('week_ending', { ascending: false });
-  if (error) throw error;
-  return (data as UpdateRow[]).map(asUpdate);
+  const res = await fetch('/api/trial-updates', { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: UpdateRow[] };
+  return (payload.items ?? []).map(asUpdate);
 }
 
 export async function upsertUpdate(
@@ -197,49 +180,48 @@ export async function upsertUpdate(
     trialId: string; weekEnding: string; stage: TrialStage; health: TrialHealth;
   },
 ): Promise<TrialUpdate> {
-  const payload: Record<string, unknown> = {
-    trial_id: input.trialId,
-    week_ending: input.weekEnding,
-    due_date: input.dueDate ?? null,
-    stage: input.stage,
-    health: input.health,
-    owner: input.owner ?? null,
-    what_happened: input.whatHappened ?? null,
-    next_step: input.nextStep ?? null,
-    updated_at: new Date().toISOString(),
-  };
-  if (input.id) payload.id = input.id;
-  if (input.createdBy && !input.id) payload.created_by = input.createdBy;
-  // Upsert on the (trial_id, week_ending) unique index so re-saving
-  // the same reporting week replaces rather than duplicates.
-  const { data, error } = await sb()
-    .from('trial_updates')
-    .upsert(payload, { onConflict: 'trial_id,week_ending' })
-    .select('*').single();
-  if (error) throw error;
-  return asUpdate(data as UpdateRow);
+  const res = await fetch('/api/trial-updates', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      id: input.id,
+      trialId: input.trialId,
+      weekEnding: input.weekEnding,
+      dueDate: input.dueDate ?? null,
+      stage: input.stage,
+      health: input.health,
+      owner: input.owner ?? null,
+      whatHappened: input.whatHappened ?? null,
+      nextStep: input.nextStep ?? null,
+    }),
+  });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { item?: UpdateRow };
+  if (!payload.item) throw new Error('empty response from /api/trial-updates');
+  return asUpdate(payload.item);
 }
 
 export async function deleteUpdate(id: string): Promise<void> {
-  const { error } = await sb().from('trial_updates').delete().eq('id', id);
-  if (error) throw error;
+  const res = await fetch(`/api/trial-updates/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw await asError(res);
 }
 
 /** Weekly Report use-case — all updates for one week-ending date,
- *  joined to their trial. Finished trials are excluded by default
- *  because the public report only shows ongoing work. */
+ *  joined to their trial. Finished trials are excluded by default. */
 export async function listUpdatesForWeek(
   weekEnding: string, opts: { includeFinished?: boolean } = {},
 ): Promise<{ trial: Trial; update: TrialUpdate }[]> {
-  const [uRes, tRes] = await Promise.all([
-    sb().from('trial_updates').select('*').eq('week_ending', weekEnding),
-    sb().from('trials').select('*'),
+  const [trialsRes, updatesRes] = await Promise.all([
+    fetch('/api/trials', { cache: 'no-store' }),
+    fetch(`/api/trial-updates?week=${encodeURIComponent(weekEnding)}`, { cache: 'no-store' }),
   ]);
-  if (uRes.error) throw uRes.error;
-  if (tRes.error) throw tRes.error;
-  const trialById = new Map((tRes.data as TrialRow[]).map((r) => [r.id, asTrial(r)]));
+  if (!trialsRes.ok) throw await asError(trialsRes);
+  if (!updatesRes.ok) throw await asError(updatesRes);
+  const trialsPayload = (await trialsRes.json()) as { items?: TrialRow[] };
+  const updatesPayload = (await updatesRes.json()) as { items?: UpdateRow[] };
+  const trialById = new Map((trialsPayload.items ?? []).map((r) => [r.id, asTrial(r)]));
   const out: { trial: Trial; update: TrialUpdate }[] = [];
-  for (const u of uRes.data as UpdateRow[]) {
+  for (const u of updatesPayload.items ?? []) {
     const trial = trialById.get(u.trial_id);
     if (!trial) continue;
     if (!opts.includeFinished && trial.finishedAt) continue;
@@ -250,37 +232,27 @@ export async function listUpdatesForWeek(
 
 /** All updates for one trial, newest first. Used by Weekly History. */
 export async function listUpdatesForTrial(trialId: string): Promise<TrialUpdate[]> {
-  const { data, error } = await sb()
-    .from('trial_updates').select('*')
-    .eq('trial_id', trialId)
-    .order('week_ending', { ascending: false });
-  if (error) throw error;
-  return (data as UpdateRow[]).map(asUpdate);
+  const res = await fetch(`/api/trial-updates?trialId=${encodeURIComponent(trialId)}`, { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: UpdateRow[] };
+  return (payload.items ?? []).map(asUpdate);
 }
 
-// ── Date helpers ──────────────────────────────────────────────
+// ── Date helpers (pure, no network) ──────────────────────────
 
-/** The external tracker treats the week-ending date as a
- *  Wednesday. Given any date, return the Wednesday of its week in
- *  YYYY-MM-DD (local time, no TZ shifting). */
+/** The external tracker treats the week-ending date as a Wednesday. */
 export function wednesdayOf(d: Date = new Date()): string {
-  const day = d.getDay(); // 0=Sun..6=Sat
-  // Wednesday = 3. Shift forward to the nearest Wed; if we're past
-  // Wed, snap backwards. (So Monday → Wed in 2 days; Thursday → Wed
-  // of same week, i.e. 1 day back.)
+  const day = d.getDay();
   const offset = 3 - day;
   const w = new Date(d);
   w.setDate(w.getDate() + offset);
-  // Pad to YYYY-MM-DD. Using local components matches the <input
-  // type="date"> value the UI sends.
   const y = w.getFullYear();
   const m = String(w.getMonth() + 1).padStart(2, '0');
   const dd = String(w.getDate()).padStart(2, '0');
   return `${y}-${m}-${dd}`;
 }
 
-/** List of recent week-ending Wednesdays (newest first) for the
- *  Weekly Report picker. */
+/** List of recent week-ending Wednesdays (newest first). */
 export function recentWeekEndings(count = 12): string[] {
   const out: string[] = [];
   const base = new Date();
@@ -289,8 +261,6 @@ export function recentWeekEndings(count = 12): string[] {
     d.setDate(d.getDate() - 7 * i);
     out.push(wednesdayOf(d));
   }
-  // De-dupe (first iteration might snap to the same Wednesday as the
-  // "current" one) and sort newest first.
   return Array.from(new Set(out)).sort((a, b) => b.localeCompare(a));
 }
 

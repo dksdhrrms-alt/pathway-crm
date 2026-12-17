@@ -1,46 +1,27 @@
 /**
- * Trial Materials — per-trial file attachments with team-based
- * access control. Backed by data-migration/43-trial-materials.sql
- * (trial_files table + trial-files Storage bucket) and the new
- * users.trial_access_teams column.
+ * Trial Materials — browser-side wrapper over /api/trial-files and
+ * /api/trial-report-recipients.
  *
- * Access model, in one sentence:
- *   Admin / CEO / COO / administrative_manager always see every
- *   trial's files; a Sales Director sees everything in the bucket
- *   their users.team maps to; every other user sees a trial's files
- *   only if its animal_group's bucket is listed in the user's
- *   users.trial_access_teams array.
- *
- * Versioning is implicit, keyed on (trial_id, label): re-uploading
- * the same label creates a child row (parent_file_id = previous
- * head, version = prev + 1). listFilesForTrial() returns only the
- * head of each chain by default and exposes the chain on demand.
+ * Pattern-C refactor (2026-12-17): used to upload / query / delete
+ * directly against Supabase + Storage from the browser via the anon
+ * key. All reads, writes AND the file upload itself now go through
+ * authenticated API routes using the service role key server-side.
  */
 
-import { createClient } from '@supabase/supabase-js';
 import type { AppUser, TrialAccessTeam } from './users';
 import type { AnimalGroup, Trial } from './trials';
 
-function sb() {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL!;
-  const key = process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY!;
-  return createClient(url, key, { auth: { persistSession: false } });
-}
-
 // ── animal_group → access bucket ──────────────────────────────
 
-/** The DB stores six animal_group values and access is granted
- *  against four buckets. This map is the single source of truth. */
+/** Six animal_group values → four access buckets. Single source of truth. */
 export function animalGroupToAccessTeam(g: AnimalGroup): TrialAccessTeam {
   if (g === 'Ruminants') return 'ruminants';
   if (g === 'LATAM')     return 'latam';
   if (g === 'Common')    return 'common';
-  // Poultry, Swine, Poultry/Swine
-  return 'monogastrics';
+  return 'monogastrics'; // Poultry, Swine, Poultry/Swine
 }
 
-/** Inverse — used when filtering the trial list down to a given
- *  access bucket (e.g. for the Trial Report range checkboxes). */
+/** Inverse — used when filtering trial list to one bucket. */
 export function accessTeamToAnimalGroups(t: TrialAccessTeam): AnimalGroup[] {
   if (t === 'ruminants')   return ['Ruminants'];
   if (t === 'latam')       return ['LATAM'];
@@ -52,9 +33,6 @@ export function accessTeamToAnimalGroups(t: TrialAccessTeam): AnimalGroup[] {
 
 const ADMIN_TIER = new Set(['admin', 'ceo', 'coo', 'administrative_manager']);
 
-/** Which access buckets does Director `user` cover by role alone?
- *  'swine' and 'monogastrics' sales teams both map to the
- *  monogastrics bucket, matching how the Weekly Report groups them. */
 function directorBucketsFor(user: AppUser): TrialAccessTeam[] {
   if (user.role !== 'sales_director') return [];
   if (user.team === 'monogastrics' || user.team === 'swine') return ['monogastrics'];
@@ -63,10 +41,6 @@ function directorBucketsFor(user: AppUser): TrialAccessTeam[] {
   return [];
 }
 
-/** `true` if this user may read/write files on the given trial.
- *  Buckets are one-to-one with animal_group buckets — a user
- *  with the 'common' grant sees Common R&D trials, not every
- *  trial. Admin/CEO/COO/Admin Manager bypass the whole check. */
 export function canAccessTrialFiles(user: AppUser | null | undefined, trial: Pick<Trial, 'animalGroup'>): boolean {
   if (!user) return false;
   if (ADMIN_TIER.has(user.role)) return true;
@@ -76,7 +50,6 @@ export function canAccessTrialFiles(user: AppUser | null | undefined, trial: Pic
   return grants.includes(bucket);
 }
 
-/** All access buckets a user can see, for pre-filtering lists. */
 export function accessibleBucketsFor(user: AppUser | null | undefined): TrialAccessTeam[] {
   if (!user) return [];
   if (ADMIN_TIER.has(user.role)) return ['monogastrics', 'ruminants', 'latam', 'common'];
@@ -90,7 +63,6 @@ export function accessibleBucketsFor(user: AppUser | null | undefined): TrialAcc
 export interface TrialFile {
   id: string;
   trialId: string;
-  /** null for the first version in a chain. */
   parentFileId: string | null;
   version: number;
   label: string;
@@ -118,50 +90,34 @@ function asFile(r: FileRow): TrialFile {
   };
 }
 
+async function asError(res: Response): Promise<Error> {
+  const payload = (await res.json().catch(() => null)) as { error?: string } | null;
+  return new Error(payload?.error || `request failed (${res.status})`);
+}
+
 // ── CRUD ─────────────────────────────────────────────────────
 
-/** All files for one trial, newest first. When `includeHistory` is
- *  false (default) only the head of each version chain is returned. */
 export async function listFilesForTrial(
   trialId: string, opts: { includeHistory?: boolean } = {},
 ): Promise<TrialFile[]> {
-  const { data, error } = await sb()
-    .from('trial_files').select('*')
-    .eq('trial_id', trialId)
-    .order('uploaded_at', { ascending: false });
-  if (error) throw error;
-  const rows = (data as FileRow[]).map(asFile);
-  if (opts.includeHistory) return rows;
-  // Head = row whose id is not referenced by any sibling's parent_file_id.
-  const referenced = new Set(rows.map((r) => r.parentFileId).filter(Boolean) as string[]);
-  return rows.filter((r) => !referenced.has(r.id));
+  const qs = new URLSearchParams({ trialId });
+  if (opts.includeHistory) qs.set('includeHistory', '1');
+  const res = await fetch(`/api/trial-files?${qs}`, { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: FileRow[] };
+  return (payload.items ?? []).map(asFile);
 }
 
-/** Fetch the full version chain (oldest → newest) for one file. */
 export async function listVersionChain(fileId: string): Promise<TrialFile[]> {
-  // Walk back from head, then flip.
-  const { data: headData, error: headErr } = await sb()
-    .from('trial_files').select('*').eq('id', fileId).single();
-  if (headErr) throw headErr;
-  const chain: FileRow[] = [headData as FileRow];
-  let cursor: string | null = (headData as FileRow).parent_file_id;
-  while (cursor) {
-    const { data: p, error: pErr } = await sb()
-      .from('trial_files').select('*').eq('id', cursor).maybeSingle();
-    if (pErr) throw pErr;
-    if (!p) break;
-    chain.push(p as FileRow);
-    cursor = (p as FileRow).parent_file_id;
-  }
-  return chain.reverse().map(asFile);
+  const res = await fetch(`/api/trial-files/${encodeURIComponent(fileId)}`, { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: FileRow[] };
+  return (payload.items ?? []).map(asFile);
 }
 
-/** Upload a new file (or new version of an existing one) and insert
- *  the metadata row. If a file with the same `label` already exists
- *  on this trial, the new row is linked as a child with version+1.
- *
- *  Expects a File / Blob (browser) or a Buffer-ish (server). The
- *  caller is expected to pre-check canAccessTrialFiles(). */
+/** Upload a new file (or new version of an existing one) via multipart
+ *  form data to the server. The server does the Storage upload and the
+ *  metadata insert with the service role key. */
 export async function uploadTrialFile(input: {
   trialId: string;
   label: string;
@@ -170,66 +126,23 @@ export async function uploadTrialFile(input: {
   mimeType?: string;
   uploadedBy?: string | null;
 }): Promise<TrialFile> {
-  const client = sb();
-  // Find existing head for the same label — becomes our parent.
-  const { data: existing, error: exErr } = await client
-    .from('trial_files').select('*')
-    .eq('trial_id', input.trialId)
-    .eq('label', input.label);
-  if (exErr) throw exErr;
-  const siblings = (existing ?? []) as FileRow[];
-  const referenced = new Set(siblings.map((r) => r.parent_file_id).filter(Boolean) as string[]);
-  const head = siblings.find((r) => !referenced.has(r.id)) ?? null;
+  const form = new FormData();
+  form.append('trialId', input.trialId);
+  form.append('label', input.label);
+  form.append('filename', input.filename);
+  if (input.mimeType) form.append('mimeType', input.mimeType);
+  form.append('file', input.file, input.filename);
 
-  // Build storage path with a timestamp so collisions never clobber.
-  const safeName = input.filename.replace(/[^\w.\-]/g, '_');
-  const path = `${input.trialId}/${Date.now()}_${safeName}`;
-
-  const { error: upErr } = await client.storage
-    .from('trial-files')
-    .upload(path, input.file, {
-      contentType: input.mimeType,
-      cacheControl: '3600',
-      upsert: false,
-    });
-  if (upErr) throw upErr;
-
-  const { data: pub } = client.storage.from('trial-files').getPublicUrl(path);
-
-  const payload: Record<string, unknown> = {
-    trial_id: input.trialId,
-    parent_file_id: head?.id ?? null,
-    version: head ? head.version + 1 : 1,
-    label: input.label,
-    url: pub.publicUrl,
-    storage_path: path,
-    file_size: 'size' in input.file ? (input.file as File).size : null,
-    mime_type: input.mimeType ?? null,
-    uploaded_by: input.uploadedBy ?? null,
-  };
-  const { data, error } = await client
-    .from('trial_files').insert(payload).select('*').single();
-  if (error) throw error;
-  return asFile(data as FileRow);
+  const res = await fetch('/api/trial-files', { method: 'POST', body: form });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { item?: FileRow };
+  if (!payload.item) throw new Error('empty response from /api/trial-files');
+  return asFile(payload.item);
 }
 
-/** Delete one file row + its storage object. Cascades to child
- *  versions via the FK. The caller is expected to check perms. */
 export async function deleteTrialFile(id: string): Promise<void> {
-  const client = sb();
-  const { data, error } = await client
-    .from('trial_files').select('storage_path').eq('id', id).single();
-  if (error) throw error;
-  const path = (data as { storage_path: string | null }).storage_path;
-  // Cascade will also drop child rows; collect their storage paths
-  // first so we can clean up the bucket too.
-  const { data: children } = await client
-    .from('trial_files').select('storage_path').eq('parent_file_id', id);
-  const paths = [path, ...((children ?? []) as { storage_path: string | null }[]).map((r) => r.storage_path)]
-    .filter((p): p is string => !!p);
-  if (paths.length) await client.storage.from('trial-files').remove(paths);
-  const { error: delErr } = await client.from('trial_files').delete().eq('id', id);
-  if (delErr) throw delErr;
+  const res = await fetch(`/api/trial-files/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  if (!res.ok) throw await asError(res);
 }
 
 // ── Weekly Trial Report recipients ───────────────────────────
@@ -243,10 +156,10 @@ export interface TrialReportRecipient {
 type RecipRow = { email: string; label: string | null; teams: TrialAccessTeam[]; created_at: string };
 
 export async function listReportRecipients(): Promise<TrialReportRecipient[]> {
-  const { data, error } = await sb()
-    .from('trial_report_recipients').select('*').order('email');
-  if (error) throw error;
-  return (data as RecipRow[]).map((r) => ({
+  const res = await fetch('/api/trial-report-recipients', { cache: 'no-store' });
+  if (!res.ok) throw await asError(res);
+  const payload = (await res.json()) as { items?: RecipRow[] };
+  return (payload.items ?? []).map((r) => ({
     email: r.email, label: r.label,
     teams: Array.isArray(r.teams) ? r.teams : ['monogastrics','ruminants','latam'],
     createdAt: r.created_at,
@@ -256,20 +169,20 @@ export async function listReportRecipients(): Promise<TrialReportRecipient[]> {
 export async function upsertReportRecipient(r: {
   email: string; label?: string | null; teams?: TrialAccessTeam[];
 }): Promise<void> {
-  const payload = {
-    email: r.email.trim().toLowerCase(),
-    label: r.label ?? null,
-    teams: r.teams ?? ['monogastrics','ruminants','latam'],
-  };
-  const { error } = await sb()
-    .from('trial_report_recipients').upsert(payload, { onConflict: 'email' });
-  if (error) throw error;
+  const res = await fetch('/api/trial-report-recipients', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(r),
+  });
+  if (!res.ok) throw await asError(res);
 }
 
 export async function deleteReportRecipient(email: string): Promise<void> {
-  const { error } = await sb()
-    .from('trial_report_recipients').delete().eq('email', email.trim().toLowerCase());
-  if (error) throw error;
+  const res = await fetch(
+    `/api/trial-report-recipients/${encodeURIComponent(email.trim().toLowerCase())}`,
+    { method: 'DELETE' }
+  );
+  if (!res.ok) throw await asError(res);
 }
 
 // ── Formatting helpers ───────────────────────────────────────
