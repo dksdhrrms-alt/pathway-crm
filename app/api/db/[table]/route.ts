@@ -169,7 +169,8 @@ export async function POST(
       if (payload == null) {
         return NextResponse.json({ error: 'row or rows required' }, { status: 400 });
       }
-      let q = supabase.from(table).insert(payload as Record<string, unknown>);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let q: any = supabase.from(table).insert(payload as Record<string, unknown>);
       if (body.returning !== false) q = q.select();
       if (body.single) q = q.single();
       const { data, error } = await q;
@@ -182,7 +183,8 @@ export async function POST(
       if (payload == null) {
         return NextResponse.json({ error: 'row or rows required' }, { status: 400 });
       }
-      let q = supabase
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let q: any = supabase
         .from(table)
         .upsert(payload as Record<string, unknown>, body.onConflict ? { onConflict: body.onConflict } : undefined);
       if (body.returning !== false) q = q.select();
@@ -198,7 +200,8 @@ export async function POST(
         // Guard-rail: refuse unbounded updates. Caller must filter.
         return NextResponse.json({ error: 'filters required for update' }, { status: 400 });
       }
-      let q = supabase.from(table).update(body.patch);
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      let q: any = supabase.from(table).update(body.patch);
       q = applyFilters(q, body.filters);
       if (body.returning !== false) q = q.select();
       const { data, error } = await q;
